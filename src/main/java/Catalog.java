@@ -376,7 +376,7 @@ class Catalog extends Engine {
             d.validate();
             if(!targets.add(d.target().toString().toLowerCase(Locale.ROOT)))throw new IOException("下载文件重名 · "+d.name());
         }
-        var pool=Executors.newFixedThreadPool(Math.min(16,downloads.size()));
+        var pool=Executors.newFixedThreadPool(Math.min(24,downloads.size()));
         var ready=new HashMap<Download,Path>();
         var old=new HashMap<String,List<Path>>();
         try{

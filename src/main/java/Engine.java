@@ -1,5 +1,6 @@
 import com.google.gson.*;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.io.*;
 import java.net.*;
 import java.net.http.*;
@@ -35,10 +36,13 @@ class Engine {
         return JsonParser.parseString(new String(resource(name+".json"),UTF_8)).getAsJsonObject();
     }
     static String s(JsonObject o,String key){return o.get(key).getAsString();}
-    static String stamp(Path p){
+    private record AssetState(long size,java.nio.file.attribute.FileTime modified,Object key){
+        String stamp(){return size+"-"+modified+"-"+key;}
+    }
+    private static AssetState state(Path p){
         try{
-            var a=Files.readAttributes(p,java.nio.file.attribute.BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
-            return a.isRegularFile()?a.size()+"-"+a.lastModifiedTime()+"-"+a.fileKey():null;
+            var a=Files.readAttributes(p,BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            return a.isRegularFile()?new AssetState(a.size(),a.lastModifiedTime(),a.fileKey()):null;
         }catch(IOException missing){return null;}
     }
     // Never trust a persistent stamp for executable files. Within this launcher process
@@ -146,12 +150,13 @@ class Engine {
             }finally{Files.deleteIfExists(tmp);}
         }
     }
-    private record Index(String digest,List<FileTask> assets){}
+    private record Asset(FileTask task,Path path){}
+    private record Index(String digest,List<Asset> assets){}
     private static volatile Index recentIndex;
-    private static List<FileTask> readAssets(FileTask task)throws Exception{
+    private static List<Asset> readAssets(FileTask task)throws Exception{
         return parseAssets(task,task.fetch());
     }
-    private static List<FileTask> parseAssets(FileTask task,Path path)throws Exception{
+    private static List<Asset> parseAssets(FileTask task,Path path)throws Exception{
         var old=recentIndex;
         if(old!=null&&old.digest().equals(task.hash()))return old.assets();
         var assets=new LinkedHashMap<String,FileTask>();
@@ -165,32 +170,61 @@ class Engine {
                 assets.put(h,new FileTask("assets/objects/"+part,"https://resources.download.minecraft.net/"+part,h,sizeOf(entry.getValue().getAsJsonObject(),"size")));
             }
         }
-        var value=new Index(task.hash(),List.copyOf(assets.values()));
+        var value=new Index(task.hash(),assets.values().stream().map(a->new Asset(a,a.target())).toList());
         recentIndex=value;
         return value.assets();
     }
-    private record StampTable(Path file,Verified key,Properties data){}
+    private record StampTable(Path file,Verified key,Properties data,Map<String,AssetState> matched){
+        boolean matches(Asset asset){
+            FileTask task=asset.task();
+            // Still stat every object, but format the file time only on a cache miss.
+            AssetState current=state(asset.path());
+            if(current==null)return false;
+            if(current.equals(matched.get(task.hash())))return true;
+            if(!current.stamp().equals(data.getProperty(task.hash())))return false;
+            matched.put(task.hash(),current);
+            return true;
+        }
+    }
     private static volatile StampTable lastTable;
-    private static Properties assetStamps(Path path){
+    private static StampTable assetStamps(Path path){
         var old=lastTable;
         var key=fingerprint(path,"");
-        if(key!=null&&old!=null&&old.file().equals(path)&&key.equals(old.key()))return old.data();
+        if(key!=null&&old!=null&&old.file().equals(path)&&key.equals(old.key()))return old;
         var data=new Properties();
         if(Files.isRegularFile(path))try(var in=new BufferedInputStream(Files.newInputStream(path))){
             data.load(in);
         }catch(IOException|IllegalArgumentException invalid){data.clear();}
-        lastTable=new StampTable(path,key,data);
-        return data;
+        return lastTable=new StampTable(path,key,data,new ConcurrentHashMap<>());
     }
     private static final ExecutorService scansPool=Executors.newFixedThreadPool(10,r->{
         var t=new Thread(r,"MCLG cache scan");t.setDaemon(true);return t;
     });
+    private static List<FileTask> missingAssets(List<Asset> all,StampTable verified)throws Exception{
+        var groups=new ArrayList<Callable<List<FileTask>>>();
+        for(int start=0;start<all.size();start+=192){
+            var group=all.subList(start,Math.min(start+192,all.size()));
+            groups.add(()->{
+                var missing=new ArrayList<FileTask>();
+                for(var asset:group){
+                    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+                    if(!verified.matches(asset))missing.add(asset.task());
+                }
+                return missing;
+            });
+        }
+        var pending=new ArrayList<FileTask>();
+        for(var scan:scansPool.invokeAll(groups))pending.addAll(scan.get());
+        return pending;
+    }
     private static void prepareFiles(FileTask index,Path stamps,Map<String,FileTask> jobs,Consumer<String> status)throws Exception{
-        var pool=Executors.newFixedThreadPool(24);
+        var pool=Executors.newFixedThreadPool(32);
         try{
             // Let network transfers and library checks run while reading the asset index.
             var results=new ExecutorCompletionService<Path>(pool);
-            var objects=pool.submit(()->readAssets(index));
+            var old=recentIndex;
+            Future<List<Asset>> objects=old!=null&&old.digest().equals(index.hash())&&index.unchanged()
+                ?CompletableFuture.completedFuture(old.assets()):pool.submit(()->readAssets(index));
             int outstanding=0;
             var client=jobs.get("client");
             if(!client.unchanged()){results.submit(client::fetch);outstanding++;}
@@ -201,22 +235,7 @@ class Engine {
             libraries.sort(Comparator.comparingLong(FileTask::size).reversed());
             for(var item:libraries)results.submit(item::fetch);
             var verified=assetStamps(stamps);
-            var all=objects.get();
-            var scans=new ArrayList<Future<List<FileTask>>>();
-            // Check groups of file attributes in parallel, without queuing one task per cached object.
-            for(int start=0;start<all.size();start+=256){
-                var group=all.subList(start,Math.min(start+256,all.size()));
-                scans.add(scansPool.submit(()->{
-                    var missing=new ArrayList<FileTask>();
-                    for(var asset:group){
-                        String key=stamp(asset.target());
-                        if(key==null||!key.equals(verified.getProperty(asset.hash())))missing.add(asset);
-                    }
-                    return missing;
-                }));
-            }
-            var pending=new ArrayList<FileTask>();
-            for(var scan:scans)pending.addAll(scan.get());
+            var pending=missingAssets(objects.get(),verified);
             pending.sort(Comparator.comparingLong(FileTask::size).reversed());
             for(var asset:pending)results.submit(asset::fetch);
             int total=outstanding+pending.size();
@@ -225,10 +244,10 @@ class Engine {
                 if(i%25==0||i==total)status.accept("校验与安装   "+i+" / "+total);
             }
             if(!pending.isEmpty())try{
-                var updated=(Properties)verified.clone();
+                var updated=(Properties)verified.data().clone();
                 for(var a:pending){
-                    String key=stamp(a.target());
-                    if(key!=null)updated.setProperty(a.hash(),key);
+                    var key=state(a.target());
+                    if(key!=null)updated.setProperty(a.hash(),key.stamp());
                 }
                 Path temp=Files.createTempFile(cache,"verified-",".tmp");
                 try{
@@ -285,13 +304,12 @@ class Engine {
         jobs.put("client",task(profile.client(),v.getAsJsonObject("downloads").getAsJsonObject("client")));
         var stamps=cache.resolve("verified-"+profile.index()+".properties");
         if(warm){
-            jobs.get("client").cached();
-            if(idx.cached())parseAssets(idx,idx.target());
-            assetStamps(stamps);
-            for(var entry:jobs.entrySet()){
-                if(Thread.currentThread().isInterrupted())break;
-                if(!entry.getKey().equals("client"))entry.getValue().cached();
-            }
+            // Local disk only. Cancellation propagates to scans when switching instances.
+            var checks=new ArrayList<Callable<Boolean>>();
+            jobs.values().stream().sorted(Comparator.comparingLong(FileTask::size).reversed())
+                .forEach(job->checks.add(job::cached));
+            scansPool.invokeAll(checks);
+            if(idx.cached())missingAssets(parseAssets(idx,idx.target()),assetStamps(stamps));
             return List.of();
         }
         jobs.values().forEach(j->cp.add(j.target().toString()));
@@ -310,7 +328,7 @@ class Engine {
         if(account!=null)name=account.name;
         if(account==null&&!name.matches("[a-zA-Z0-9_]{3,16}"))throw new IOException("昵称需为 3–16 位英文字母、数字或下划线");
         var uuid=account!=null?account.id:UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(UTF_8));
-        var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name=Minecraft "+Loaders.display(mc),"-Dmclg.player="+uuid));
+        var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name="+(Modpacks.isPack(mc)?Modpacks.caption(mc):"Minecraft "+Loaders.display(mc)),"-Dmclg.player="+uuid));
         // Delay expensive top-tier compilation of one-off startup code. Keep C2 for hot game code.
         if(profile.major()==25&&Runtime.version().feature()==25&&System.getProperty("java.vm.name","").contains("Server VM")
             &&Files.isSameFile(Path.of(java),Path.of(System.getProperty("java.home"),"bin/java"))){

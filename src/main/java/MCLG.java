@@ -250,7 +250,7 @@ public class MCLG extends Style {
         var identity=panel(new BorderLayout());identity.add(profile,BorderLayout.WEST);identity.add(name);
         Glass.combo(mode);Glass.combo(choice);
         var baseRenderer=choice.getRenderer();
-        choice.setRenderer((l,v,i,sel,focus)->baseRenderer.getListCellRendererComponent(l,v==null?"":i<0?Loaders.version(v)+(Modpacks.isPack(v)?" · #"+v.split("[+]")[1]:""):Loaders.display(v),i,sel,focus));
+        choice.setRenderer((l,v,i,sel,focus)->baseRenderer.getListCellRendererComponent(l,v==null?"":i>=0?Loaders.display(v):Modpacks.isPack(v)?Modpacks.caption(v):Loaders.version(v),i,sel,focus));
         var details=panel(new GridLayout(1,3));
         details.add(field("玩家名称",identity));
         var login=field("登录方式",mode);login.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0,1,0,1,new Color(0xcdd9e9)),login.getBorder()));details.add(login);
@@ -270,7 +270,8 @@ public class MCLG extends Style {
         version.add(block,BorderLayout.WEST);
         var v=panel(new GridLayout(2,1));
         choice.addActionListener(e->{if(!changing&&!busy&&choice.getSelectedItem()!=null&&!mc.equals(choice.getSelectedItem()))switchTo((String)choice.getSelectedItem());});
-        var selector=panel(new FlowLayout(FlowLayout.LEFT,0,0));selector.add(label("Minecraft  ",17,ink));choice.setPreferredSize(new Dimension(178,25));selector.add(choice);
+        var selector=panel(new BorderLayout());selector.add(instanceLabel,BorderLayout.WEST);
+        choice.setPreferredSize(new Dimension(178,25));selector.add(choice);
         v.add(selector);v.add(edition);
         version.add(v);foot.add(version);
         go.setIcon(glyph(6));go.setIconTextGap(9);go.setFont(new Font("SansSerif",1,17));go.setPreferredSize(new Dimension(174,52));
@@ -344,7 +345,7 @@ public class MCLG extends Style {
             body.add(row(button("返回",dialog::dispose),compatible?primary("下载所选版本",()->{
                 var selected=list.getSelectedValue();if(selected==null)return;
                 dialog.dispose();if(k==3)confirmModpack(selected);else confirmFiles(selected,k);
-            }):hint("当前 Minecraft 不兼容，请切换版本后下载。"),hint(k==3?"按整合包要求新建实例，不覆盖已有游戏。":compatible?"安装前会检查前置依赖。":"")),BorderLayout.SOUTH);
+            }):hint("当前 Minecraft 不兼容，请切换版本后下载。"),hint(k==3?"以整合包名称新建实例，保留已有游戏。":compatible?"安装前会检查前置依赖。":"")),BorderLayout.SOUTH);
             dialog.setContentPane(body);dialog.setSize(640,560);dialog.setLocationRelativeTo(frame);dialog.setVisible(true);
         });
     }
@@ -383,7 +384,7 @@ public class MCLG extends Style {
     }
     void removeModpack(String id){
         if(id==null||!Modpacks.isPack(id)||busy)return;
-        if(!confirmTrash("移除整合包",label(Modpacks.caption(id),17,ink),
+        if(!confirmTrash("移除整合包",label(Modpacks.caption(id),17,ink),hint(Modpacks.details(id)),
             hint("将此实例连同世界、配置、外观和所有资源一起移到废纸篓。"),hint("其他实例不受影响。")))return;
         try{
             Management.ensureStopped(id);
@@ -398,8 +399,7 @@ public class MCLG extends Style {
     }
     JPanel modpackPage(){
         modpacks.setCellRenderer((l,id,i,selected,focus)->{
-            var info=Modpacks.info(id);
-            var p=item(info.title()+"    ·    "+info.version(),"Minecraft "+Loaders.version(id)+"    ·    "+Loaders.label(id)+"    ·    #"+id.split("[+]")[1],null,selected);
+            var p=item(Modpacks.caption(id),Modpacks.details(id),null,selected);
             p.add(label(id.equals(mc)?"当前实例":"已安装",14,id.equals(mc)?green:muted),BorderLayout.EAST);return p;
         });
         modpacks.addMouseListener(new MouseAdapter(){public void mouseClicked(MouseEvent e){
@@ -431,7 +431,7 @@ public class MCLG extends Style {
         String ask=required>0?"此资源有依赖性，是否一并下载？":offer?"此光影需要加载模组，是否一并下载？":"是否安装所选版本？";
         var body=new ArrayList<Object>();
         body.add(label(ask,18,ink));
-        body.add(hint("Minecraft "+Loaders.display(mc)+"    ·    "+(required>0?"含 "+required+" 个必需前置":"所选资源")));
+        body.add(hint(instanceName(mc)+"    ·    "+(required>0?"含 "+required+" 个必需前置":"所选资源")));
         var rows=new JTextArea(Math.min(10,2+plan.required().size()+plan.suggested().size()),41);
         rows.setEditable(false);
         rows.setFont(new Font(Font.SANS_SERIF,Font.PLAIN,14));rows.setForeground(ink);
@@ -476,7 +476,7 @@ public class MCLG extends Style {
         list.setFixedCellHeight(64);list.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         var sc=new JScrollPane(list);sc.setBorder(BorderFactory.createLineBorder(new Color(0xe4eaf0)));return sc;
     }
-    final JLabel edition=hint(""),listing=hint(" "),directoryLabel=hint(" "),folderTitle=label(" ",17,ink);
+    final JLabel instanceLabel=label("Minecraft  ",17,ink),edition=hint(""),listing=hint(" "),directoryLabel=hint(" "),folderTitle=label(" ",17,ink);
     final JComboBox<String> choice=new JComboBox<>();
     final JList<Versions.Release> versions=new JList<>();
     final JTextField findVersion=new JTextField(13);
@@ -485,6 +485,9 @@ public class MCLG extends Style {
     final JLabel versionCount=hint("");
     List<Versions.Release> releases=List.of();
     boolean changing,loading;
+    static String instanceName(String id){
+        return (Modpacks.isPack(id)?"":"Minecraft ")+Loaders.display(id);
+    }
     void syncVersion()throws IOException{
         changing=true;
         try{
@@ -496,7 +499,9 @@ public class MCLG extends Style {
         boolean present=Versions.installed(mc);
         if(present)warm(active);
         choice.setVisible(present);
-        edition.setText(present?(Modpacks.isPack(mc)?Modpacks.info(mc).title()+"  ·  "+Modpacks.info(mc).version():"Java 版    ·    "+Loaders.label(mc)+" "+active.loader()):"尚未安装游戏");
+        instanceLabel.setVisible(!Modpacks.isPack(mc));
+        choice.setToolTipText(present?Loaders.display(mc):null);
+        edition.setText(present?(Modpacks.isPack(mc)?Modpacks.details(mc):"Java 版    ·    "+Loaders.label(mc)+" "+active.loader()):"尚未安装游戏");
         go.setText(!present?"下载版本":mode.getSelectedIndex()==1?"登录并启动":"启动游戏");
         for(int i:new int[]{2,3,4,7,8})tabs.get(i).setEnabled(present);
         if(!present)kind.setSelectedIndex(3);
@@ -506,8 +511,8 @@ public class MCLG extends Style {
         updateCategory();
         pages(0,0);
         tabs.get(2).setEnabled(present&&!plain);tabs.get(4).setEnabled(present);
-        folderTitle.setText(mc+" 独立目录");directoryLabel.setText(root.toString());
-        searchId++;hits.setListData(new Hit[0]);description.setText(kind.getSelectedIndex()==3?"浏览热门整合包，或输入名称搜索":"搜索适用于 "+mc+" 的内容");
+        folderTitle.setText(Loaders.display(mc)+" 独立目录");directoryLabel.setText(root.toString());
+        searchId++;hits.setListData(new Hit[0]);description.setText(kind.getSelectedIndex()==3?"浏览热门整合包，或输入名称搜索":"搜索适用于 "+Loaders.version(mc)+" 的内容");
         filter.setText("");installed=List.of();filterMods();generation++;
         updateLook();slim.setSelected(Files.exists(game.resolve("looks/slim")));
 
@@ -520,7 +525,7 @@ public class MCLG extends Style {
             boolean fromVanilla=Loaders.type(mc).equals("vanilla");
             Versions.select(id);
             if(fromVanilla&&kind.getSelectedIndex()!=3&&!Loaders.type(id).equals("vanilla"))kind.setSelectedIndex(0);
-            syncVersion();save();show(view);message("当前版本   Minecraft "+Loaders.display(id));if(view==1&&!query.getText().isBlank())searchNow();
+            syncVersion();save();show(view);message("当前实例   "+instanceName(id));if(view==1&&!query.getText().isBlank())searchNow();
         }catch(Exception e){error(e);}
     }
     void getVersion(){
@@ -683,7 +688,8 @@ public class MCLG extends Style {
     JPanel localPage(){
         var icon=new ImageIcon(Landscape.logo().getScaledInstance(44,44,Image.SCALE_SMOOTH));
         installedList.setCellRenderer((l,id,i,selected,focus)->{
-            var p=item("Minecraft  "+Loaders.version(id),"Java 版    ·    "+Loaders.label(id)+(Modpacks.isPack(id)?"    ·    "+Modpacks.caption(id):""),icon,selected);
+            var p=Modpacks.isPack(id)?item(Modpacks.caption(id),Modpacks.details(id),icon,selected):
+                item("Minecraft  "+Loaders.version(id),"Java 版    ·    "+Loaders.label(id),icon,selected);
             p.add(label(id.equals(mc)?"当前版本":"已安装",14,id.equals(mc)?green:muted),BorderLayout.EAST);return p;
         });
         installedList.addMouseListener(new MouseAdapter(){public void mouseClicked(MouseEvent e){
@@ -708,7 +714,7 @@ public class MCLG extends Style {
             scan.checked()==0?"没有可检测的"+category:scan.skipped().isEmpty()?"已安装的"+category+"均为最新兼容版本":"未找到可安装的"+category+"更新";
         var body=new ArrayList<Object>();
         body.add(label(result,18,ink));
-        body.add(hint("Minecraft "+Loaders.display(scan.instance())+"    ·    已检测 "+scan.checked()+" 个"+category+
+        body.add(hint(instanceName(scan.instance())+"    ·    已检测 "+scan.checked()+" 个"+category+
             (empty?"":"    ·    "+scan.offers().size()+" 个可更新")));
         var toggles=new ArrayList<JCheckBox>();
         if(!empty){
@@ -774,7 +780,7 @@ public class MCLG extends Style {
         void apply(){
             String q=query.getText().strip().toLowerCase(Locale.ROOT);
             list.setListData(packs.stream().filter(p->p.title().toLowerCase(Locale.ROOT).contains(q)).toArray(Management.Pack[]::new));
-            stats.setText("Minecraft "+mc+"    /    "+(packs.isEmpty()?"暂无"+title:"共 "+packs.size()+" 个    ·    游戏可见 "+packs.stream().filter(Management.Pack::enabled).count()+" 个"));
+            stats.setText(instanceName(mc)+"    /    "+(packs.isEmpty()?"暂无"+title:"共 "+packs.size()+" 个    ·    游戏可见 "+packs.stream().filter(Management.Pack::enabled).count()+" 个"));
         }
         void reload(){
             int n=++request;Path dir=game;
@@ -792,7 +798,7 @@ public class MCLG extends Style {
             if(pack==null){message("请选择"+title);return;}
             if(busy){message("请先退出游戏或等待当前操作结束");return;}
             if(delete&&!confirmTrash("删除"+title,label("将所选"+title+"移到废纸篓？",17,ink),
-                hint("Minecraft "+mc+"    /    "+pack.title()),hint(pack.folder()?"将移除整个包文件夹及其内容。":"仅移除这个 ZIP，不影响其他文件。")))return;
+                hint(instanceName(mc)+"    /    "+pack.title()),hint(pack.folder()?"将移除整个包文件夹及其内容。":"仅移除这个 ZIP，不影响其他文件。")))return;
             try{
                 Management.ensureStopped(mc);
                 if(delete)pack.trash();else pack.flip();
@@ -835,7 +841,7 @@ public class MCLG extends Style {
         if(mod==null){message("请先选中要删除的模组");return;}
         if(busy){message("请先退出游戏或等待当前操作结束");return;}
         Object[] prompt={label("将「"+mod.title()+"」移到废纸篓？",16,ink),
-            hint("Minecraft "+mc+"    /    "+mod.file().getFileName()),
+            hint(instanceName(mc)+"    /    "+mod.file().getFileName()),
             hint(mod.builtin()?"保留外观图片。重新导入皮肤或披风可恢复此模组。":"不会删除存档或配置。依赖此模组的其他模组可能无法启动。")};
         if(JOptionPane.showOptionDialog(frame,prompt,"删除模组",JOptionPane.YES_NO_OPTION,JOptionPane.WARNING_MESSAGE,
             null,new Object[]{"移到废纸篓","取消"},"取消")!=0)return;
@@ -881,7 +887,7 @@ public class MCLG extends Style {
         String q=filter.getText().strip().toLowerCase(Locale.ROOT);
         modList.setListData(installed.stream().filter(m->(m.title()+" "+m.file().getFileName()).toLowerCase(Locale.ROOT).contains(q)).toArray(Mod[]::new));
         long active=installed.stream().filter(Mod::enabled).count();
-        counts.setText("Minecraft "+mc+"     /     "+(installed.isEmpty()?"尚未安装模组，可前往下载中心":"共 "+installed.size()+" 个     ·     已启用 "+active+" 个     ·     已停用 "+(installed.size()-active)+" 个"));
+        counts.setText(instanceName(mc)+"     /     "+(installed.isEmpty()?"尚未安装模组，可前往下载中心":"共 "+installed.size()+" 个     ·     已启用 "+active+" 个     ·     已停用 "+(installed.size()-active)+" 个"));
     }
     void refresh(){
         int job=++generation;
@@ -1011,8 +1017,8 @@ public class MCLG extends Style {
         readSkin();
         var dir=game.resolve("looks");
         if(Files.exists(dir.resolve("removed"))){look.setText("外观模组已删除，重新导入图片即可恢复");return;}
-        if(Files.exists(game.resolve("mods/mclg-local-look.jar.disabled"))){look.setText("Minecraft "+Loaders.display(mc)+"    /    请在模组管理中启用 MCLG Local Look");return;}
-        look.setText("Minecraft "+Loaders.display(mc)+"    /    皮肤  "+(Files.exists(dir.resolve("skin.png"))?"已导入":"默认")+"       披风  "+(Files.exists(dir.resolve("cape.png"))?"已导入":"无"));
+        if(Files.exists(game.resolve("mods/mclg-local-look.jar.disabled"))){look.setText(instanceName(mc)+"    /    请在模组管理中启用 MCLG Local Look");return;}
+        look.setText(instanceName(mc)+"    /    皮肤  "+(Files.exists(dir.resolve("skin.png"))?"已导入":"默认")+"       披风  "+(Files.exists(dir.resolve("cape.png"))?"已导入":"无"));
     }
     void changeLook(boolean cape,boolean clear){
         if(busy)return;
@@ -1167,7 +1173,7 @@ public class MCLG extends Style {
     JPanel personalize(){
         thumb.setPreferredSize(new Dimension(290,170));
         var cover=panel(new FlowLayout(FlowLayout.LEFT,0,0));cover.add(thumb);
-        var side=stack(label("启动游戏背景",17,ink),hint("居中裁切，图片副本保存在本机。"),
+        var side=stack(label("启动游戏背景",17,ink),hint("整张替换默认背景，居中铺满首页。"),
             row(primary("选择图片",this::choosePicture),button("默认背景",()->{
                 if(busy)return;
                 try{Files.deleteIfExists(wallpaper);setPicture(null);message("已恢复默认背景");}catch(Exception ex){error(ex);}

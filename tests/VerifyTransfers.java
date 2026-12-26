@@ -23,6 +23,7 @@ class VerifyTransfers {
         byte[] payload=new byte[6*1024*1024+77];
         new Random(7).nextBytes(payload);
         var sha=VerifySpeed.digest(payload);
+        var sha512=HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-512").digest(payload));
         server.setExecutor(pool);
         server.createContext("/",x->{
             try(x){
@@ -62,6 +63,8 @@ class VerifyTransfers {
                 long before=Transfers.bytes();job.fetch();check(Transfers.bytes()==before);
             }
             check(peak.get()>1&&retry.get()==2&&plain.get()==2);
+            var mod=new Engine.FileTask("downloads/sha512",url+"split",sha512,payload.length);
+            check(Arrays.equals(Files.readAllBytes(mod.fetch()),payload));
             var corrupt=new Engine.FileTask("downloads/damaged",url+"split","0".repeat(40),payload.length);
             try{corrupt.fetch();throw new AssertionError();}catch(IOException expected){}
             check(!Files.exists(corrupt.target()));

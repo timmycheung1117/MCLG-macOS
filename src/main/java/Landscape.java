@@ -136,14 +136,20 @@ class Landscape extends JPanel {
         pine(g,480,258,198,0x0e1c39,0x203862);
         g.dispose();return img;
     }
-    static final BufferedImage panorama=scene();
+    private static class DefaultScene { static final BufferedImage image=scene(); }
     BufferedImage picture;
     Landscape(){setOpaque(false);}
     protected void paintComponent(Graphics graphics){
         var g=(Graphics2D)graphics.create();
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
-        g.drawImage(panorama,0,0,getWidth(),getHeight(),null);
-        if(picture!=null){
+        if(picture==null){
+            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+            g.drawImage(DefaultScene.image,0,0,getWidth(),getHeight(),null);
+        }else{
+            // Transparent pixels reveal a plain surface, never the previous wallpaper.
+            if(picture.getColorModel().hasAlpha()){
+                g.setColor(Style.bg);
+                g.fillRect(0,0,getWidth(),getHeight());
+            }
             g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR);
             double scale=Math.max(getWidth()/(double)picture.getWidth(),getHeight()/(double)picture.getHeight());
             int w=(int)Math.ceil(picture.getWidth()*scale),h=(int)Math.ceil(picture.getHeight()*scale);

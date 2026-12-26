@@ -15,7 +15,7 @@ final class Loaders extends Engine {
     static String label(String id){return LABELS[List.of(TYPES).indexOf(type(id))];}
     static String version(String id){return id.split("[-+]",2)[0];}
     static String key(String ver,String type){return ver+("fabric".equals(type)?"":"-"+type);}
-    static String display(String id){return version(id)+" · "+label(id)+(Modpacks.isPack(id)?" · "+Modpacks.caption(id):"");}
+    static String display(String id){return Modpacks.isPack(id)?Modpacks.caption(id)+" · "+Modpacks.details(id):version(id)+" · "+label(id);}
     static boolean external(String id){return type(id).endsWith("forge");}
     static final String FORGE="https://maven.minecraftforge.net/net/minecraftforge/forge/";
     static final String NEO="https://maven.neoforged.net/releases/net/neoforged/neoforge/";

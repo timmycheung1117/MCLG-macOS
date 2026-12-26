@@ -62,6 +62,9 @@ class VerifyModpacks {
         Path first=Files.writeString(Engine.game.resolve("mods/a.jar"),"personal");
         var two=Modpacks.install(plan,s->{},fake);
         check(Engine.mc.equals(one.id())&&!one.dir().equals(two.dir())&&Versions.local().size()==3);
+        check(Modpacks.caption(one.id()).equals("Test")&&Modpacks.caption(two.id()).equals("Test"));
+        check(Loaders.display(one.id()).startsWith("Test · ")&&!Loaders.display(one.id()).equals(Loaders.display(two.id())));
+        check(new Modpacks.Info("  星球物语  ","1").title().equals("星球物语"));
         Versions.select(two.id());
         check(Loaders.version(Engine.mc).equals("26.1")&&Loaders.type(Engine.mc).equals("fabric"));
         for(String name:List.of("mods/a.jar","shaderpacks/b.zip","resourcepacks/c.zip"))

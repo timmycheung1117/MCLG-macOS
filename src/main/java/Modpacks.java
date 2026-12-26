@@ -10,7 +10,13 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 final class Modpacks extends Engine {
     static boolean isPack(String id){return id.contains("+");}
-    record Info(String title,String version){}
+    record Info(String title,String version){
+        Info{
+            title=title==null?"":title.replaceAll("[\\p{Cntrl}]"," ").strip();
+            if(title.isBlank())title="整合包";
+            if(title.regionMatches(true,0,"<html>",0,6))title="＜"+title.substring(1);
+        }
+    }
     private static final Map<String,Info> names=new ConcurrentHashMap<>();
     static Info info(String id){
         return names.computeIfAbsent(id,key->{
@@ -21,7 +27,10 @@ final class Modpacks extends Engine {
             return new Info("整合包","");
         });
     }
-    static String caption(String id){return "#"+id.substring(id.indexOf('+')+1)+" "+info(id).title();}
+    static String caption(String id){return info(id).title();}
+    static String details(String id){
+        return "Minecraft "+Loaders.version(id)+" · "+Loaders.label(id)+" · "+info(id).version()+" · #"+id.substring(id.indexOf('+')+1);
+    }
     static JsonObject archive(JsonObject version){
         JsonObject file=null;
         for(var entry:version.getAsJsonArray("files")){
@@ -145,7 +154,7 @@ final class Modpacks extends Engine {
         String id=pack.baseId()+"+"+UUID.randomUUID().toString().substring(0,8);
         Files.createDirectories(base);
         Path dir=Files.createDirectory(Versions.directory(id));
-        var pool=Executors.newFixedThreadPool(16);
+        var pool=Executors.newFixedThreadPool(24);
         boolean complete=false;
         try{
             var files=new LinkedHashMap<String,Future<Path>>();

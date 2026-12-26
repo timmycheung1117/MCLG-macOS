@@ -12,8 +12,8 @@ import java.util.zip.GZIPInputStream;
 // Range workers never wait on the pools that schedule whole files. Limit extra connections
 // across the launcher, even while a modpack and Minecraft are downloading together.
 final class Transfers extends Engine {
-    private static final Semaphore slots=new Semaphore(16);
-    private static final ExecutorService lanes=Executors.newFixedThreadPool(16,r->{
+    private static final Semaphore slots=new Semaphore(24);
+    private static final ExecutorService lanes=Executors.newFixedThreadPool(24,r->{
         var thread=new Thread(r,"MCLG range");thread.setDaemon(true);return thread;
     });
     private static final java.util.concurrent.atomic.LongAdder received=new java.util.concurrent.atomic.LongAdder();
@@ -46,7 +46,7 @@ final class Transfers extends Engine {
             var builder=HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3)).header("User-Agent",USER_AGENT);
             if(range!=null)builder.header("Range","bytes="+range);
             if(gzip)builder.header("Accept-Encoding","gzip");
-            var response=(gzip?http:ranges).send(builder.build(),HttpResponse.BodyHandlers.ofInputStream());
+            var response=(range==null?http:ranges).send(builder.build(),HttpResponse.BodyHandlers.ofInputStream());
             int code=response.statusCode();
             if(code==200||range!=null&&code==206)return response;
             response.body().close();
@@ -64,7 +64,8 @@ final class Transfers extends Engine {
     }
     static boolean download(FileTask task,Path temp,boolean pack,boolean allowRanges)throws Exception{
         long size=task.size();
-        int extra=size>=16L*1024*1024?7:size>=6L*1024*1024?5:size>=2L*1024*1024?3:0;
+        long mib=1024*1024;
+        int extra=size>=24*mib?11:size>=8*mib?7:size>=4*mib?5:size>=2*mib?3:size>=mib?1:0;
         if(allowRanges&&extra>0&&slots.tryAcquire(extra)){
             try{
                 try{return split(task,temp,pack,extra+1);}
@@ -84,7 +85,7 @@ final class Transfers extends Engine {
         var workers=new ArrayList<Future<?>>();
         try(var in=new Meter(first.body())){
             if(first.statusCode()==200)return copyVerified(in,temp,task.hash());
-            try(var file=FileChannel.open(temp,StandardOpenOption.WRITE,StandardOpenOption.TRUNCATE_EXISTING)){
+            try(var file=FileChannel.open(temp,StandardOpenOption.READ,StandardOpenOption.WRITE,StandardOpenOption.TRUNCATE_EXISTING)){
                 for(int i=1;i<count;i++){
                     long from=step*i,end=i==count-1?task.size():step*(i+1);
                     workers.add(lanes.submit(()->{
@@ -101,11 +102,24 @@ final class Transfers extends Engine {
                     }));
                 }
                 write(first,in,file,0,step,task.size());
-                for(var job:workers)try{job.get();}
-                catch(ExecutionException e){throw new IOException("分段传输失败",e.getCause());}
+                // Hash completed ranges in order while later ones are still arriving.
+                var digest=java.security.MessageDigest.getInstance(task.hash().length()==40?"SHA-1":"SHA-512");
+                var bytes=ByteBuffer.allocate(65536);
+                for(int i=0;i<count;i++){
+                    if(i!=0)try{workers.get(i-1).get();}
+                    catch(ExecutionException e){throw new IOException("分段传输失败",e.getCause());}
+                    long end=i==count-1?task.size():step*(i+1);
+                    for(long pos=i*step;pos<end;){
+                        bytes.clear().limit((int)Math.min(bytes.capacity(),end-pos));
+                        int n=file.read(bytes,pos);
+                        if(n<=0)throw new EOFException("分段校验不完整");
+                        digest.update(bytes.array(),0,n);
+                        pos+=n;
+                    }
+                }
+                return file.size()==task.size()&&HexFormat.of().formatHex(digest.digest()).equalsIgnoreCase(task.hash());
             }finally{for(var job:workers)job.cancel(true);}
         }
-        return valid(temp,task.hash());
     }
     private static void write(HttpResponse<?> response,InputStream in,FileChannel file,long pos,long end,long size)throws Exception{
         String expected="bytes "+pos+"-"+(end-1)+"/"+size;
