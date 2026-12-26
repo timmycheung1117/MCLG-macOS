@@ -158,6 +158,7 @@ final class Modpacks extends Engine {
         boolean complete=false;
         try{
             var files=new LinkedHashMap<String,Future<Path>>();
+            pack.parts().forEach(p->DownloadProgress.plan(p.hash(),p.size()));
             for(var part:pack.parts().stream().sorted(Comparator.comparingLong(Part::size).reversed()).toList())files.computeIfAbsent(part.hash(),h->pool.submit(part::fetch));
             // Workers write only to the content cache. Only this thread owns the new instance.
             names.put(id,pack.info());

@@ -15,6 +15,6 @@ python3 scripts/look-build.py "$tmp"
 javac --release 17 -encoding UTF-8 -d "$tmp/classes" -cp vendor/gson.jar src/main/java/*.java
 javac -Xlint:-options --release 8 -d "$tmp/classes" src/bridge/java/SessionBridge.java
 (cd "$tmp/classes" && jar xf "$OLDPWD/vendor/gson.jar" com)
-jar cfe "$tmp/MCLG.jar" MCLG -C "$tmp/classes" . -C resources changes.txt -C resources intro.wav -C resources release.pub -C resources game.json -C resources fabric.json -C vendor LICENSE-Gson.txt -C "$tmp" appearance -C "$tmp" mac
+jar cfe "$tmp/MCLG.jar" MCLG -C "$tmp/classes" . -C resources changes.txt -C resources intro.wav -C resources alipay.jpg -C resources wechat.jpg -C resources release.pub -C resources game.json -C resources fabric.json -C vendor LICENSE-Gson.txt -C "$tmp" appearance -C "$tmp" mac
 mv "$tmp/MCLG.jar" build/MCLG.jar
 cp 'scripts/启动 MCLG.command' build/

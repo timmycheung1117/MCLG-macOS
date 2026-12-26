@@ -347,6 +347,7 @@ final class ResourceUpdates extends Catalog {
         var pool=Executors.newFixedThreadPool(Math.min(24,changes.size()));
         try{
             var queue=new ExecutorCompletionService<Map.Entry<Change,Path>>(pool);
+            for(var c:changes)if(!c.reuse())DownloadProgress.plan(c.file().hash(),c.file().size());
             for(var change:changes.stream().sorted(Comparator.comparingLong((Change c)->c.file().size()).reversed()).toList())queue.submit(()->Map.entry(change,fetch(change)));
             for(int i=1;i<=changes.size();i++){
                 var pair=queue.take().get();files.put(pair.getKey(),pair.getValue());

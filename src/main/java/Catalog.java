@@ -96,6 +96,14 @@ class Catalog extends Engine {
             for(var value:data.getAsJsonArray(key))join.add(value.getAsString());
             return join.toString();
         }
+        long size(int kind){
+            if(kind==3){
+                var archive=Modpacks.archive(data);
+                return archive==null?-1:sizeOf(archive,"size");
+            }
+            var file=selectedFile(data,kind);
+            return file==null?-1:sizeOf(file,"size");
+        }
         boolean hasRequired(){
             if(data.has("dependencies"))for(var e:data.getAsJsonArray("dependencies"))
                 if("required".equals(optional(e.getAsJsonObject(),"dependency_type")))return true;
@@ -159,12 +167,12 @@ class Catalog extends Engine {
                     if(Files.exists(disabled,LinkOption.NOFOLLOW_LINKS)){
                         if(!valid(disabled,hash))throw new IOException("停用区存在不同内容的同名文件，请先处理 "+name);
                         check(disabled,kind);
-                        return disabled;
+                        DownloadProgress.finish(hash);return disabled;
                     }
                 }
                 p=new FileTask("downloads/"+hash,url,hash,size).fetch();
             }
-            check(p,kind);return p;
+            check(p,kind);DownloadProgress.finish(hash);return p;
         }
     }
     static boolean contains(JsonArray a,String str){return a.contains(new JsonPrimitive(str));}
@@ -180,6 +188,13 @@ class Catalog extends Engine {
     }
     private static Download file(JsonObject v,int k)throws IOException{
         if(!fits(v,k))throw new Incompatible("前置版本不兼容 "+Loaders.display(mc)+" · "+s(v,"name"));
+        JsonObject file=selectedFile(v,k);
+        if(file==null)throw new IOException("未找到可用文件");
+        var result=new Download(s(file,"filename"),s(file,"url"),s(file.getAsJsonObject("hashes"),"sha512"),k,id(s(v,"id")),sizeOf(file,"size"));
+        result.validate();
+        return result;
+    }
+    private static JsonObject selectedFile(JsonObject v,int k){
         JsonObject file=null;
         for(var x:v.getAsJsonArray("files")){
             var o=x.getAsJsonObject();
@@ -187,10 +202,7 @@ class Catalog extends Engine {
                 file=o;if(o.get("primary").getAsBoolean())break;
             }
         }
-        if(file==null)throw new IOException("未找到可用文件");
-        var result=new Download(s(file,"filename"),s(file,"url"),s(file.getAsJsonObject("hashes"),"sha512"),k,id(s(v,"id")),sizeOf(file,"size"));
-        result.validate();
-        return result;
+        return file;
     }
     private static JsonObject compatible(String project,int kind,Source source)throws Exception{
         var resolved=source.latest(project,kind);
@@ -392,6 +404,7 @@ class Catalog extends Engine {
         var old=new HashMap<String,List<Path>>();
         try{
             var jobs=new ExecutorCompletionService<Map.Entry<Download,Path>>(pool);
+            downloads.forEach(d->DownloadProgress.plan(d.hash(),d.size()));
             for(var d:downloads.stream().sorted(Comparator.comparingLong(Download::size).reversed()).toList())jobs.submit(()->Map.entry(d,d.fetch()));
             // Only inspect mod IDs, and overlap that work with network I/O.
             if(downloads.stream().anyMatch(d->d.kind()==0)){

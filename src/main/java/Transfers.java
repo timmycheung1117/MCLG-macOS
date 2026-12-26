@@ -25,19 +25,23 @@ final class Transfers extends Engine {
     private static final class Meter extends FilterInputStream {
         volatile long last=System.nanoTime();
         private final ScheduledFuture<?> deadline;
-        Meter(InputStream in){
-            super(in);
+        private final DownloadProgress.Part progress;
+        long transferred;
+        Meter(InputStream in,DownloadProgress.Part progress){
+            super(in);this.progress=progress;
             deadline=watch.scheduleAtFixedRate(()->{
                 if(System.nanoTime()-last>TimeUnit.SECONDS.toNanos(35))try{in.close();}catch(IOException ignored){}
             },35,10,TimeUnit.SECONDS);
         }
         public int read(byte[] bytes,int offset,int length)throws IOException{
             int n=super.read(bytes,offset,length);
-            if(n>0){received.add(n);last=System.nanoTime();}
+            if(n>0){received.add(n);transferred+=n;if(progress!=null)progress.current.addAndGet(n);last=System.nanoTime();}
             return n;
         }
         public void close()throws IOException{deadline.cancel(false);super.close();}
     }
+    private static final HttpClient mirrorClient=HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(Duration.ofSeconds(6)).build();
     private static final HttpClient ranges=HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofSeconds(12)).build();
     // Distribute a large asset index over a few reusable HTTP/2 connections.
@@ -51,10 +55,11 @@ final class Transfers extends Engine {
     private static HttpResponse<InputStream> request(String url,boolean pack,String range,boolean gzip)throws Exception{
         URI uri=pack?Modpacks.source(url,false):URI.create(url);
         for(int n=0;n<=4;n++){
-            var builder=HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3)).header("User-Agent",USER_AGENT);
+            boolean mirror=!pack&&DownloadSources.HOST.equals(uri.getHost());
+            var builder=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(mirror?10:22)).header("User-Agent",USER_AGENT);
             if(range!=null)builder.header("Range","bytes="+range);
             if(gzip)builder.header("Accept-Encoding","gzip");
-            HttpClient client=range!=null?ranges:http;
+            HttpClient client=mirror?mirrorClient:range!=null?ranges:http;
             if(range==null&&"resources.download.minecraft.net".equals(uri.getHost()))
                 client=ObjectsCDN.clients[url.hashCode()&3];
             var response=client.send(builder.build(),HttpResponse.BodyHandlers.ofInputStream());
@@ -74,7 +79,24 @@ final class Transfers extends Engine {
         catch(IOException e){r.body().close();throw e;}
     }
     static boolean download(FileTask task,Path temp,boolean pack,boolean allowRanges)throws Exception{
+        String alt=pack||!task.hash().matches("[0-9a-fA-F]{40}")?null:DownloadSources.mirror(task.url());
+        if(alt!=null){
+            boolean mirror=DownloadSources.firstMirror(task.url());
+            var alternate=new FileTask(task.path(),alt,task.hash(),task.size());
+            try{
+                if(transfer(mirror?alternate:task,temp,false,allowRanges))return true;
+            }catch(IOException failure){
+                if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+            }
+            boolean valid=transfer(mirror?task:alternate,temp,false,allowRanges);
+            if(valid)DownloadSources.preferBackup(task.url(),!mirror);
+            return valid;
+        }
+        return transfer(task,temp,pack,allowRanges);
+    }
+    private static boolean transfer(FileTask task,Path temp,boolean pack,boolean allowRanges)throws Exception{
         long size=task.size();
+        DownloadProgress.Part progress;
         long mib=1024*1024;
         int wanted=size>=16*mib?16:size>=8*mib?12:size>=4*mib?8:size>=2*mib?6:size>=mib?4:size>=mib/2?2:1;
         // Keep spare lanes useful when several large downloads overlap.
@@ -82,22 +104,28 @@ final class Transfers extends Engine {
         while(extra>0&&!slots.tryAcquire(extra))extra/=2;
         if(extra>0){
             try{
-                try{return split(task,temp,pack,extra+1);}
+                try{return split(task,temp,pack,extra+1,DownloadProgress.begin(task.hash(),size));}
                 catch(IOException failed){
                     if(Thread.currentThread().isInterrupted())throw new InterruptedException();
                     // A proxy may reject or rewrite Range headers. Retry as a normal GET.
                 }
             }finally{slots.release(extra);}
         }
-        try(var in=new Meter(request(task.url(),pack,null,false).body())){
+        progress=DownloadProgress.begin(task.hash(),size);
+        var response=request(task.url(),pack,null,false);
+        if(progress!=null){
+            progress.current.set(0);
+            if(size<0)progress.size=response.headers().firstValueAsLong("Content-Length").orElse(-1);
+        }
+        try(var in=new Meter(response.body(),progress)){
             return copyVerified(in,temp,task.hash());
         }
     }
-    private static boolean split(FileTask task,Path temp,boolean pack,int count)throws Exception{
+    private static boolean split(FileTask task,Path temp,boolean pack,int count,DownloadProgress.Part progress)throws Exception{
         long step=task.size()/count;
         var first=request(task.url(),pack,"0-"+(step-1),false);
         var workers=new ArrayList<Future<?>>();
-        try(var in=new Meter(first.body())){
+        try(var in=new Meter(first.body(),progress)){
             if(first.statusCode()==200)return copyVerified(in,temp,task.hash());
             try(var file=FileChannel.open(temp,StandardOpenOption.READ,StandardOpenOption.WRITE,StandardOpenOption.TRUNCATE_EXISTING)){
                 for(int i=1;i<count;i++){
@@ -106,7 +134,13 @@ final class Transfers extends Engine {
                         for(int attempt=0;attempt<2;attempt++){
                             try{
                                 var r=request(task.url(),pack,from+"-"+(end-1),false);
-                                try(var part=new Meter(r.body())){write(r,part,file,from,end,task.size());}
+                                try(var part=new Meter(r.body(),progress)){
+                                    try{write(r,part,file,from,end,task.size());}
+                                    catch(IOException e){
+                                        if(progress!=null)progress.current.addAndGet(-part.transferred);
+                                        throw e;
+                                    }
+                                }
                                 break;
                             }catch(IOException e){
                                 if(attempt!=0||!file.isOpen()||Thread.currentThread().isInterrupted())throw e;

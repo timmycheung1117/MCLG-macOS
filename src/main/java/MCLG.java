@@ -22,11 +22,17 @@ public class MCLG extends Style {
     JLabel status=label("准备就绪",13,muted),look=label("",14,green);
     JProgressBar progress=new JProgressBar();
     final JLabel rate=hint("");
+    double averageRate;
     long lastBytes,lastTick;
-    final javax.swing.Timer meter=new javax.swing.Timer(800,e->{
+    final javax.swing.Timer meter=new javax.swing.Timer(400,e->{
         long now=System.nanoTime(),bytes=Transfers.bytes();
         double perSecond=(bytes-lastBytes)*1e9/Math.max(1,now-lastTick);
-        rate.setText(perSecond<=0?"":String.format(Locale.ROOT,perSecond<1048576?"%.0f KB/s":"%.1f MB/s",perSecond/(perSecond<1048576?1024:1048576)));
+        averageRate=averageRate==0?perSecond:averageRate*.65+perSecond*.35;
+        if(averageRate<1)averageRate=0;
+        var current=DownloadProgress.snapshot();
+        rate.setText(current.label(averageRate));
+        progress.setIndeterminate(!current.active()||current.total()<=0);
+        if(!progress.isIndeterminate())progress.setValue((int)(100.0*current.done()/current.total()));
         lastBytes=bytes;lastTick=now;
     });
     JTextField name=new JTextField("Player",14),query=new JTextField(16);
@@ -50,7 +56,7 @@ public class MCLG extends Style {
     JLabel javaPath=label("",13,muted);
     boolean busy;
     ArrayList<JButton> tabs=new ArrayList<>();
-    String[] headings={"启动游戏","下载中心","模组管理","导入文件","角色外观","运行设置","版本管理","光影管理","资源包管理","启动器个性化","整合包管理"};
+    String[] headings={"启动游戏","下载中心","模组管理","导入文件","角色外观","运行设置","版本管理","光影管理","资源包管理","启动器个性化","整合包管理","支持作者"};
     static JLabel label(String text,int size,Color color){
         var l=new JLabel(text);l.putClientProperty("html.disable",true);l.setFont(new Font("SansSerif",size>=16?1:0,size));l.setForeground(color);return l;
     }
@@ -115,12 +121,13 @@ public class MCLG extends Style {
     }
     <T> void work(String text,Callable<T> job,Consumer<T> done){
         if(busy){Toolkit.getDefaultToolkit().beep();return;}
+        DownloadProgress.reset(true);averageRate=0;
         lastBytes=Transfers.bytes();lastTick=System.nanoTime();meter.start();
         busy=true;choice.setEnabled(false);installVersion.setEnabled(false);go.setEnabled(false);message(text);progress.setVisible(true);progress.setIndeterminate(true);
         new SwingWorker<T,Void>(){
             protected T doInBackground()throws Exception{return job.call();}
             protected void done(){
-                meter.stop();rate.setText("");
+                meter.stop();DownloadProgress.reset(false);rate.setText("");
                 busy=false;choice.setEnabled(true);installVersion.setEnabled(versions.getSelectedIndex()>=0);go.setEnabled(true);progress.setIndeterminate(false);progress.setVisible(false);
                 try{done.accept(get());}catch(Exception e){error(e);}
             }
@@ -277,7 +284,11 @@ public class MCLG extends Style {
         go.setIcon(glyph(6));go.setIconTextGap(9);go.setFont(new Font("SansSerif",1,17));go.setPreferredSize(new Dimension(174,52));
         var folder=button("",()->open(game));folder.setIcon(glyph(3));folder.setToolTipText("打开游戏目录");folder.setPreferredSize(new Dimension(52,52));
         folder.getAccessibleContext().setAccessibleName("游戏目录");folder.setBackground(new Color(220,230,247));
-        var actions=panel(new FlowLayout(FlowLayout.RIGHT,10,0));actions.add(folder);actions.add(go);
+        var actions=panel(new FlowLayout(FlowLayout.RIGHT,10,0));actions.add(folder);
+        var launchBox=panel(new BorderLayout(0,4));
+        var email=label(AUTHOR,12,ink);email.setHorizontalAlignment(SwingConstants.CENTER);
+        email.setToolTipText("作者邮箱");
+        launchBox.add(email,BorderLayout.NORTH);launchBox.add(go);actions.add(launchBox);
         foot.add(actions,BorderLayout.EAST);scene.add(foot,BorderLayout.SOUTH);return scene;
     }
     void syncMode(JLabel profile){
@@ -336,7 +347,7 @@ public class MCLG extends Style {
             list.setCellRenderer((l,r,i,sel,f)->{
                 String name=(i==0?"最新  ·  ":"")+r.title()+(k!=3&&r.hasRequired()?"    ·    有前置":"");
                 String info=k==3?"MC "+r.tags("game_versions")+"    ·    "+r.tags("loaders")+"    ·    "+r.date().substring(0,10):r.info();
-                return item(name,info,icons.get(hit.icon()),sel);
+                return item(name,DownloadProgress.format(r.size(k))+"    ·    "+info,icons.get(hit.icon()),sel);
             });
             var desc=new JTextArea(hit.desc(),3,44);desc.setEditable(false);desc.setLineWrap(true);desc.setWrapStyleWord(true);
             desc.setOpaque(false);desc.setForeground(muted);
@@ -355,6 +366,7 @@ public class MCLG extends Style {
             var title=label(plan.info().title()+"  ·  "+plan.info().version(),17,ink);
             var content=new Object[]{title,hint("Minecraft "+profile),
                 label("模组 "+plan.count("mods")+"     光影 "+plan.count("shaderpacks")+"     资源包 "+plan.count("resourcepacks"),15,green),
+                hint("整合包资源合计 "+DownloadProgress.sum(plan.parts().stream().mapToLong(Modpacks.Part::size))+"（不含游戏本体）"),
                 hint("将新建独立实例，保留所有现有实例和存档。"),
                 hint("包含客户端可选文件和作者配置。仅安装你信任的整合包。")};
             if(JOptionPane.showOptionDialog(frame,content,"安装整合包",JOptionPane.YES_NO_OPTION,JOptionPane.PLAIN_MESSAGE,
@@ -441,9 +453,10 @@ public class MCLG extends Style {
             var names=new StringBuilder();int index=0;
             for(var file:plan.pick(offer&&include.isSelected())){
                 String role=index==0?"所选":index<=required?"必需":"推荐";
-                names.append(role).append("    ").append(Catalog.labels[file.kind()]).append("    ").append(file.name()).append("\n");
+                names.append(role).append("    ").append(Catalog.labels[file.kind()]).append("    ").append(DownloadProgress.format(file.size())).append("    ").append(file.name()).append("\n");
                 index++;
             }
+            names.append("合计    ").append(DownloadProgress.sum(plan.pick(offer&&include.isSelected()).stream().mapToLong(Download::size)));
             rows.setText(names.toString());rows.setCaretPosition(0);
         };
         render.run();
@@ -622,7 +635,18 @@ public class MCLG extends Style {
         return page;
     }
     JPanel downloads(){
-        var page=panel(new BorderLayout(0,12));page.add(title("下载中心"),BorderLayout.NORTH);
+        var page=panel(new BorderLayout(0,12));
+        var head=panel(new BorderLayout());head.add(title("下载中心"));
+        var source=new JComboBox<>(DownloadSources.OPTIONS);
+        source.setSelectedIndex(DownloadSources.preference);
+        source.addActionListener(e->{
+            DownloadSources.select(source.getSelectedIndex());
+            prefs.setProperty("source",String.valueOf(DownloadSources.preference));
+            try{save();}catch(IOException problem){error(problem);}
+        });
+        source.setToolTipText("中国大陆优先 BMCLAPI，其他地区优先官方源。模组等使用发布方提供的下载地址。");
+        head.add(row(hint("Minecraft 下载源 · 官方 / BMCLAPI"),source),BorderLayout.EAST);
+        page.add(head,BorderLayout.NORTH);
         downloadsPane.addTab("模组、光影、资源包与整合包",contentPage());
         downloadsPane.addTab("Minecraft 版本",versionPage());
         downloadsPane.addChangeListener(e->{
@@ -729,7 +753,7 @@ public class MCLG extends Style {
                 row.setBorder(BorderFactory.createCompoundBorder(BorderFactory.createMatteBorder(0,0,1,0,bg),new EmptyBorder(6,9,9,15)));
                 row.add(toggle,BorderLayout.NORTH);
                 var details=panel(new GridLayout(0,1,0,3));details.setBorder(new EmptyBorder(0,26,0,0));
-                details.add(label(offer.current()+"    →    "+offer.next(),14,green));
+                details.add(label(offer.current()+"    →    "+offer.next()+"   ·   "+DownloadProgress.sum(offer.files().stream().filter(c->!c.reuse()).mapToLong(c->c.file().size())),14,green));
                 for(var dep:offer.files().subList(1,offer.files().size())){
                     details.add(hint((dep.reuse()?"沿用前置":"一并安装前置")+"    "+dep.file().name()+(dep.enable()?"":"   （停用）")));
                 }
@@ -1225,9 +1249,59 @@ public class MCLG extends Style {
             row(button("检查更新",()->checkUpdate(true)),button("更新日志",this::showNotes),button("更新源",this::updateSettings),button("打开目录",()->open(root)),button("查看启动日志",()->{try{Desktop.getDesktop().open(root.resolve("launch.log").toFile());}catch(Exception e){message("尚无启动日志");}})),
             hint("MCLG 为独立第三方启动器，与 Mojang 和 Microsoft 无隶属关系。"));
     }
+    static final String AUTHOR="timmycheung1117@gmail.com";
+    JPanel supportPage(){
+        var page=panel(new BorderLayout(24,10));
+        var preview=new JPanel(){
+            Image image;
+            void choose(String file,String name){
+                var resource=MCLG.class.getResource("/"+file+".jpg");
+                if(resource==null)return;
+                image=new ImageIcon(resource).getImage();
+                getAccessibleContext().setAccessibleName(name+"收款码");
+                repaint();
+            }
+            protected void paintComponent(Graphics graphics){
+                super.paintComponent(graphics);
+                var g=(Graphics2D)graphics.create();
+                int w=getWidth(),h=getHeight();
+                g.setColor(new Color(242,246,253));g.fillRoundRect(0,0,w,h,20,20);
+                if(image==null){
+                    var logo=Landscape.logo();
+                    g.drawImage(logo,(w-86)/2,h/2-67,86,86,null);
+                    String tip="请选择左侧的支持方式";
+                    g.setFont(new Font("SansSerif",0,14));g.setColor(muted);
+                    g.drawString(tip,(w-g.getFontMetrics().stringWidth(tip))/2,h/2+54);
+                }else{
+                    double scale=Math.min((w-24.0)/image.getWidth(null),(h-24.0)/image.getHeight(null));
+                    int iw=(int)(image.getWidth(null)*scale),ih=(int)(image.getHeight(null)*scale);
+                    g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                    g.drawImage(image,(w-iw)/2,(h-ih)/2,iw,ih,null);
+                }
+                g.dispose();
+            }
+        };
+        preview.setOpaque(false);
+        var alipay=primary("支付宝",()->preview.choose("alipay","支付宝"));
+        var wechat=primary("微信",()->preview.choose("wechat","微信"));
+        alipay.putClientProperty("role",null);wechat.putClientProperty("role",null);
+        alipay.setBackground(new Color(13,103,214));wechat.setBackground(new Color(0,128,76));
+        alipay.setForeground(white);wechat.setForeground(white);
+        var buttons=panel(new GridLayout(1,2,12,0));buttons.add(alipay);buttons.add(wechat);
+        var copy=button("复制邮箱",()->{
+            Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new java.awt.datatransfer.StringSelection(AUTHOR),null);
+            message("已复制作者邮箱");
+        });
+        var left=stack(title("支持作者"),hint("感谢你使用 MCLG！"),hint("支持完全自愿，所有功能都可以免费使用。"),
+            Box.createVerticalStrut(6),label("选择支持方式",16,ink),buttons,hint("请用对应的应用扫码并核对收款人。"),
+            Box.createVerticalStrut(16),label("联系作者",16,ink),label(AUTHOR,14,ink),copy);
+        left.setPreferredSize(new Dimension(286,480));
+        page.add(left,BorderLayout.WEST);page.add(preview);return page;
+    }
     void init()throws Exception{
         Files.createDirectories(game.resolve("looks"));
         if(Files.exists(config))try(var in=Files.newInputStream(config)){prefs.load(in);}
+        DownloadSources.preference=switch(prefs.getProperty("source","0")){case "1"->1;case "2"->2;default->0;};
         for(int j=0;j<4;j++)try{colors[j]=new Color(Integer.parseInt(prefs.getProperty("color"+j)));}catch(Exception ignored){}
         rail.accent=colors[3];
         if(Files.isRegularFile(wallpaper))try{setPicture(picture(wallpaper));}catch(Exception ignored){}
@@ -1241,19 +1315,19 @@ public class MCLG extends Style {
         var links=panel(null);links.setLayout(new BoxLayout(links,BoxLayout.Y_AXIS));
         var brand=row(new JLabel(new ImageIcon(logo.getScaledInstance(38,38,Image.SCALE_SMOOTH))),label("MCLG",21,ink));
         brand.setMaximumSize(new Dimension(200,52));brand.setAlignmentX(.5f);links.add(brand);
-        for(int i:new int[]{0,1,6,2,7,8,10,3,4,9,5}){
+        for(int i:new int[]{0,1,6,2,7,8,10,3,4,9,5,11}){
             if(i==0||i==2||i==4){
                 var group=hint(i==0?"游戏":i==2?"内容管理":"个人设置");
                 group.setBorder(new EmptyBorder(10,17,5,0));group.setAlignmentX(.5f);
                 group.setMaximumSize(new Dimension(200,40));links.add(group);
             }
             int index=i;var b=Glass.link(headings[i],glyph(i<6?i:i+2),()->show(index));
-            b.setMaximumSize(new Dimension(200,36));b.setAlignmentX(.5f);
-            while(tabs.size()<=i)tabs.add(null);tabs.set(i,b);links.add(b);links.add(Box.createVerticalStrut(3));
+            b.setMinimumSize(new Dimension(150,28));b.setPreferredSize(new Dimension(170,34));b.setMaximumSize(new Dimension(200,34));b.setAlignmentX(.5f);
+            while(tabs.size()<=i)tabs.add(null);tabs.set(i,b);links.add(b);links.add(Box.createVerticalStrut(2));
         }
         nav.add(links);nav.add(row(hint("MCLG  "+Updates.VERSION+"  ·  macOS")),BorderLayout.SOUTH);
         deck.setBackground(bg);deck.add(home(),"0");
-        int i=1;for(var p:List.of(downloads(),manager(),imports(),looks(),settings(),localPage(),shaders.page(),resources.page(),personalize(),modpackPage())){
+        int i=1;for(var p:List.of(downloads(),manager(),imports(),looks(),settings(),localPage(),shaders.page(),resources.page(),personalize(),modpackPage(),supportPage())){
             var page=panel(new BorderLayout());page.setBorder(new EmptyBorder(18,20,14,20));
             var body=card(white,18);body.add(p);page.add(body);deck.add(page,""+i++);
         }

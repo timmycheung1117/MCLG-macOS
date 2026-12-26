@@ -1,0 +1,44 @@
+import java.util.stream.LongStream;
+
+class VerifyProgress {
+    static void require(boolean yes){if(!yes)throw new AssertionError();}
+    public static void main(String[] args)throws Exception{
+        require(DownloadSources.mainland("CN","UTC"));
+        require(DownloadSources.mainland("","Asia/Shanghai"));
+        require(!DownloadSources.mainland("US","America/New_York"));
+        String official="https://resources.download.minecraft.net/ab/abcd";
+        require(DownloadSources.mirror(official).equals("https://bmclapi2.bangbang93.com/assets/ab/abcd"));
+        require(DownloadSources.mirror("https://libraries.minecraft.net/org/example.jar").endsWith("/maven/org/example.jar"));
+        for(String url:new String[]{"https://cdn.modrinth.com/v.jar","https://login.live.com/","http://libraries.minecraft.net/a",
+                "https://libraries.minecraft.net.example/a","https://libraries.minecraft.net/a?param=b"})
+            require(DownloadSources.mirror(url)==null);
+        DownloadSources.preference=2;
+        require(DownloadSources.firstMirror(official));
+        DownloadSources.preferBackup(official,false);
+        require(!DownloadSources.firstMirror(official));
+        DownloadSources.select(1);
+        DownloadSources.preferBackup(official,true);
+        require(DownloadSources.firstMirror(official));
+        DownloadSources.select(1);
+        require(!DownloadSources.firstMirror(official));
+        DownloadProgress.reset(true);
+        DownloadProgress.plan("a",2048);
+        DownloadProgress.plan("a",2048);
+        DownloadProgress.plan("b",4096);
+        var progress=DownloadProgress.begin("a",2048);
+        progress.current.addAndGet(1024);
+        require(DownloadProgress.snapshot().label(1024).contains("剩余约 5 秒"));
+        DownloadProgress.begin("a",2048).current.addAndGet(2048);
+        DownloadProgress.finish("a");
+        require(DownloadProgress.snapshot().done()==2048&&DownloadProgress.snapshot().total()==6144);
+        DownloadProgress.finish("b");
+        require(!DownloadProgress.snapshot().active()&&DownloadProgress.snapshot().total()==2048);
+        DownloadProgress.plan("c",-1);
+        require(DownloadProgress.snapshot().label(1000).contains("剩余时间未知"));
+        require(DownloadProgress.sum(LongStream.of(1024,2048)).equals("3.0 KB"));
+        require(DownloadProgress.sum(LongStream.of(-1,2048)).equals("大小未知"));
+        DownloadProgress.reset(false);
+        for(String file:new String[]{"alipay.jpg","wechat.jpg"})require(Engine.resource(file).length>100000);
+        System.out.println("PASS regional routing, cooldown, size, progress, retry accounting, ETA and support assets");
+    }
+}

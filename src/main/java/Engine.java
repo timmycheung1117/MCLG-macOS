@@ -128,7 +128,7 @@ class Engine {
         Path fetch(boolean packSource)throws Exception{
             var out=target();
             boolean remember=remember();
-            if(cached())return out;
+            if(cached()){DownloadProgress.finish(hash);return out;}
             Files.createDirectories(out.getParent());
             var tmp=Files.createTempFile(out.getParent(),"part",null);
             try{
@@ -167,7 +167,7 @@ class Engine {
                     if(after!=null&&original!=null&&original.file().equals(after.file())&&original.modified().equals(after.modified()))checked.put(out,after);
                 }
                 return out;
-            }finally{Files.deleteIfExists(tmp);}
+            }finally{DownloadProgress.finish(hash);Files.deleteIfExists(tmp);}
         }
     }
     private record Asset(FileTask task,Path path){}
@@ -257,15 +257,17 @@ class Engine {
             var groups=ready?scanAssets(old.assets(),verified):null;
             int outstanding=0;
             var client=jobs.get("client");
-            if(!client.unchanged()){results.submit(client::fetch);outstanding++;}
+            if(!client.unchanged()){DownloadProgress.plan(client.hash(),client.size());results.submit(client::fetch);outstanding++;}
             var libraries=new ArrayList<>(jobs.values());
             libraries.remove(client);
             libraries.removeIf(FileTask::unchanged);
             outstanding+=libraries.size();
             libraries.sort(Comparator.comparingLong(FileTask::size).reversed());
+            libraries.forEach(f->DownloadProgress.plan(f.hash(),f.size()));
             for(var item:libraries)results.submit(item::fetch);
             var pending=collectScans(ready?groups:scanAssets(objects.get(),verified));
             pending.sort(Comparator.comparingLong(FileTask::size).reversed());
+            pending.forEach(f->DownloadProgress.plan(f.hash(),f.size()));
             for(var asset:pending)results.submit(asset::fetch);
             int total=outstanding+pending.size();
             for(int i=1;i<=total;i++){
