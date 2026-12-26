@@ -11,11 +11,11 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 final class Loaders extends Engine {
     static final String[] TYPES={"fabric","forge","neoforge","vanilla"};
     static final String[] LABELS={"Fabric","Forge","NeoForge","原版"};
-    static String type(String id){return id.contains("-")?id.substring(id.indexOf('-')+1):"fabric";}
+    static String type(String id){id=id.split("[+]",2)[0];return id.contains("-")?id.substring(id.indexOf('-')+1):"fabric";}
     static String label(String id){return LABELS[List.of(TYPES).indexOf(type(id))];}
-    static String version(String id){return id.split("-",2)[0];}
+    static String version(String id){return id.split("[-+]",2)[0];}
     static String key(String ver,String type){return ver+("fabric".equals(type)?"":"-"+type);}
-    static String display(String id){return version(id)+" · "+label(id);}
+    static String display(String id){return version(id)+" · "+label(id)+(Modpacks.isPack(id)?" · "+Modpacks.caption(id):"");}
     static boolean external(String id){return type(id).endsWith("forge");}
     static final String FORGE="https://maven.minecraftforge.net/net/minecraftforge/forge/";
     static final String NEO="https://maven.neoforged.net/releases/net/neoforged/neoforge/";
@@ -50,25 +50,32 @@ final class Loaders extends Engine {
             var lock=channel.tryLock()){
             if(lock==null)throw new IOException(display(id)+" 正在安装，请勿重复操作");
             if(Versions.installed(id))throw new IOException(display(id)+" 已安装，请切换到已有实例");
-            return installNew(release,kind,javaBin,status);
+            var profile=installNew(release,kind,javaBin,status,id,null);
+            if(!id.equals("26.1"))Versions.write(profile.dir().resolve("installed.json"),profile);
+            return profile;
         }catch(java.nio.channels.OverlappingFileLockException e){
             throw new IOException(display(id)+" 正在安装，请勿重复操作",e);
         }
     }
-    private static Versions.Profile installNew(Versions.Release release,String kind,String javaBin,Consumer<String> status)throws Exception{
-        if(kind.equals("fabric"))return Versions.install(release,status);
-        String ver=release.id(),id=key(ver,kind);
+    static Versions.Profile installNew(Versions.Release release,String kind,String javaBin,Consumer<String> status,String id,String pin)throws Exception{
+        String ver=release.id();
+        if(kind.equals("fabric")&&pin==null)return Versions.install(release,status);
         Management.ensureStopped(id);
         var v=ver.equals("26.1")?metadata("game"):Versions.vanilla(release);
         Versions.compatibility(v);
+        if(kind.equals("fabric")){
+            var p=Versions.fabric(id,pin,v);
+            prepare(p,status);
+            return p;
+        }
         boolean neo=kind.equals("neoforge");
         String repo=neo?NEO:FORGE;
         status.accept("匹配 "+display(id));
-        String loader=external(id)?latest(text(repo+"maven-metadata.xml"),ver,neo):"";
+        String loader=pin!=null?(kind.equals("forge")?ver+"-"+pin:pin):external(id)?latest(text(repo+"maven-metadata.xml"),ver,neo):"";
         var p=new Versions.Profile(id,loader,v,empty(v));
         var client=cache.resolve(p.client());
         var from=cache.resolve(ver.equals("26.1")?"client.jar":"clients/"+ver+".jar");
-        if(!Files.exists(client)&&valid(from,s(v.getAsJsonObject("downloads").getAsJsonObject("client"),"sha1"))){
+        if(!Modpacks.isPack(id)&&!Files.exists(client)&&valid(from,s(v.getAsJsonObject("downloads").getAsJsonObject("client"),"sha1"))){
             Files.createDirectories(client.getParent());Files.copy(from,client);
         }
         prepare(p,status);
@@ -99,7 +106,7 @@ final class Loaders extends Engine {
             p=new Versions.Profile(id,loader,v,f);
             prepare(p,status);
         }
-        Versions.write(p.dir().resolve("installed.json"),p);return p;
+        return p;
     }
     static String module(String name){return name.split(":")[0]+":"+name.split(":")[1];}
     static Path libs(Versions.Profile p){return p.dir().resolve("loader/libraries");}

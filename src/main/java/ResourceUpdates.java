@@ -213,7 +213,7 @@ final class ResourceUpdates extends Catalog {
     }
     private static Map<Change,Path> prepare(List<Change> changes,Consumer<String> status)throws Exception{
         var files=new HashMap<Change,Path>();
-        var pool=Executors.newFixedThreadPool(Math.min(8,changes.size()));
+        var pool=Executors.newFixedThreadPool(Math.min(12,changes.size()));
         try{
             var queue=new ExecutorCompletionService<Map.Entry<Change,Path>>(pool);
             for(var change:changes)queue.submit(()->Map.entry(change,fetch(change)));

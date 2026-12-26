@@ -55,9 +55,10 @@ class Engine {
             return new Verified(hash,a.get("fileKey"),(Long)a.get("size"),a.get("lastModifiedTime"),a.get("ctime"));
         }catch(IOException|UnsupportedOperationException|IllegalArgumentException e){return null;}
     }
+    private static final ThreadLocal<byte[]> bufferPool=ThreadLocal.withInitial(()->new byte[65536]);
     static boolean transfer(InputStream in,OutputStream out,String hash)throws Exception{
         var digest=MessageDigest.getInstance(hash.length()==40?"SHA-1":"SHA-512");
-        byte[] buffer=new byte[64*1024];
+        byte[] buffer=bufferPool.get();
         for(int n;(n=in.read(buffer))!=-1;){
             if(Thread.currentThread().isInterrupted())throw new InterruptedException();
             digest.update(buffer,0,n);
@@ -76,10 +77,11 @@ class Engine {
     }
     record FileTask(String path,String url,String hash){
         Path target(){return cache.resolve(path);}
-        Path fetch()throws Exception{
+        Path fetch()throws Exception{return fetch(false);}
+        Path fetch(boolean packSource)throws Exception{
             var out=target();
             boolean remember=path.startsWith("libraries/")||path.startsWith("clients/")||
-                path.equals("client.jar")||path.startsWith("assets/indexes/");
+                path.startsWith("downloads/")||path.equals("client.jar")||path.startsWith("assets/indexes/");
             Verified before=remember?fingerprint(out,hash):null;
             if(before!=null&&before.equals(checked.get(out)))return out;
             if(valid(out,hash)){
@@ -90,13 +92,17 @@ class Engine {
             var tmp=Files.createTempFile(out.getParent(),"part",null);
             try{
                 Path local=support.resolve("minecraft").resolve(path);
+                if(path.startsWith("clients/packs/")){
+                    String file=out.getFileName().toString();
+                    local=cache.resolve(file.equals("26.1.jar")?"client.jar":"clients/"+file);
+                }
                 boolean copied=false;
                 if(Files.isRegularFile(local,LinkOption.NOFOLLOW_LINKS)){
                     try(var in=Files.newInputStream(local)){copied=copyVerified(in,tmp,hash);}
                     catch(IOException ignored){/* Try the original URL if the local copy is inaccessible. */}
                 }
                 if(!copied)for(int i=1;i<=3;i++){
-                    try(var in=get(url).body()){
+                    try(var in=packSource?Modpacks.open(url):get(url).body()){
                         if(!copyVerified(in,tmp,hash))throw new IOException("校验失败");
                         break;
                     }catch(IOException e){
@@ -104,7 +110,13 @@ class Engine {
                         Thread.sleep(i*650L);
                     }
                 }
-                return Files.move(tmp,out,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
+                var original=remember?fingerprint(tmp,hash):null;
+                Files.move(tmp,out,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
+                if(remember){
+                    var after=fingerprint(out,hash);
+                    if(after!=null&&original!=null&&original.file().equals(after.file())&&original.modified().equals(after.modified()))checked.put(out,after);
+                }
+                return out;
             }finally{Files.deleteIfExists(tmp);}
         }
     }
@@ -129,6 +141,19 @@ class Engine {
         recentIndex=value;
         return value.assets();
     }
+    private record StampTable(Path file,Verified key,Properties data){}
+    private static volatile StampTable lastTable;
+    private static Properties assetStamps(Path path){
+        var old=lastTable;
+        var key=fingerprint(path,"");
+        if(key!=null&&old!=null&&old.file().equals(path)&&key.equals(old.key()))return old.data();
+        var data=new Properties();
+        if(Files.isRegularFile(path))try(var in=new BufferedInputStream(Files.newInputStream(path))){
+            data.load(in);
+        }catch(IOException|IllegalArgumentException invalid){data.clear();}
+        lastTable=new StampTable(path,key,data);
+        return data;
+    }
     private static void prepareFiles(FileTask index,Path stamps,Map<String,FileTask> jobs,Consumer<String> status)throws Exception{
         var pool=Executors.newFixedThreadPool(16);
         try{
@@ -137,14 +162,23 @@ class Engine {
             var objects=pool.submit(()->readAssets(index));
             results.submit(jobs.get("client")::fetch);
             for(var entry:jobs.entrySet())if(!entry.getKey().equals("client"))results.submit(entry.getValue()::fetch);
-            var verified=new Properties();
-            if(Files.isRegularFile(stamps))try(var input=new BufferedInputStream(Files.newInputStream(stamps))){
-                verified.load(input);
-            }catch(IOException|IllegalArgumentException invalid){verified.clear();}
+            var verified=assetStamps(stamps);
+            var all=objects.get();
+            var scans=new ArrayList<Future<List<FileTask>>>();
+            // Check groups of file attributes in parallel, without queuing one task per cached object.
+            for(int start=0;start<all.size();start+=256){
+                var group=all.subList(start,Math.min(start+256,all.size()));
+                scans.add(pool.submit(()->{
+                    var missing=new ArrayList<FileTask>();
+                    for(var asset:group){
+                        String key=stamp(asset.target());
+                        if(key==null||!key.equals(verified.getProperty(asset.hash())))missing.add(asset);
+                    }
+                    return missing;
+                }));
+            }
             var pending=new ArrayList<FileTask>();
-            for(var asset:objects.get()){
-                var key=stamp(asset.target());
-                if(key!=null&&key.equals(verified.getProperty(asset.hash())))continue;
+            for(var scan:scans)for(var asset:scan.get()){
                 pending.add(asset);
                 results.submit(asset::fetch);
             }
@@ -154,13 +188,14 @@ class Engine {
                 if(i%25==0||i==total)status.accept("校验与安装   "+i+" / "+total);
             }
             if(!pending.isEmpty())try{
+                var updated=(Properties)verified.clone();
                 for(var a:pending){
                     String key=stamp(a.target());
-                    if(key!=null)verified.setProperty(a.hash(),key);
+                    if(key!=null)updated.setProperty(a.hash(),key);
                 }
                 Path temp=Files.createTempFile(cache,"verified-",".tmp");
                 try{
-                    try(var stream=new BufferedOutputStream(Files.newOutputStream(temp))){verified.store(stream,"MCLG asset cache");}
+                    try(var stream=new BufferedOutputStream(Files.newOutputStream(temp))){updated.store(stream,"MCLG asset cache");}
                     Files.move(temp,stamps,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
                 }finally{Files.deleteIfExists(temp);}
             }catch(IOException ignored){/* Cache is optional; recheck on next launch. */}
@@ -213,12 +248,12 @@ class Engine {
         if(account!=null)name=account.name;
         if(account==null&&!name.matches("[a-zA-Z0-9_]{3,16}"))throw new IOException("昵称需为 3–16 位英文字母、数字或下划线");
         var uuid=account!=null?account.id:UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(UTF_8));
-        var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name=Minecraft "+mc,"-Dmclg.player="+uuid));
+        var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name=Minecraft "+Loaders.display(mc),"-Dmclg.player="+uuid));
         Path dock=root.resolve("MCLG.png");
         javax.imageio.ImageIO.write(Landscape.logo(),"png",dock.toFile());
         cmd.add("-Xdock:icon="+dock);
         if(Loaders.type(mc).equals("fabric")){
-        if(mc.matches("1\\.1[4-8](\\.[0-9]+)?")){
+        if(Loaders.version(mc).matches("1\\.1[4-8](\\.[0-9]+)?")){
             Path fix=root.resolve("mac-window.jar");
             try(var zip=new ZipOutputStream(Files.newOutputStream(fix))){
                 for(String entry:List.of("fabric.mod.json","mclg.mac.json","mclg/mac/MacWindow.class")){
@@ -234,7 +269,7 @@ class Engine {
             Path temp=Files.createTempFile(looks,"look",".tmp");
             try(var zip=new ZipOutputStream(Files.newOutputStream(temp))){
                 boolean named=!mc.startsWith("1.");
-                String mixin=named?"LocalLook":mc.matches("1\\.(1[4-9](\\.[0-9]+)?|20(\\.1)?)")?"LegacyLook":"RecordLook";
+                String mixin=named?"LocalLook":Loaders.version(mc).matches("1\\.(1[4-9](\\.[0-9]+)?|20(\\.1)?)")?"LegacyLook":"RecordLook";
                 cmd.add("-Dmclg.named="+named);
                 for(String entry:List.of("fabric.mod.json","mclg/appearance/Textures.class","mclg/mixins/"+mixin+".class")){
                     zip.putNextEntry(new ZipEntry(entry));

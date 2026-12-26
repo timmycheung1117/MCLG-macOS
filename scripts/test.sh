@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build/tests
 javac -encoding UTF-8 -cp build/MCLG.jar -d build/tests tests/*.java tools/{Remote,VerifySite}.java
-for t in VerifyDownloads VerifyInstances VerifyLooks VerifyOnlineLook VerifyResourceUpdates; do
+for t in VerifyDownloads VerifyModpacks VerifyInstances VerifyLooks VerifyOnlineLook VerifyResourceUpdates; do
   java -Djava.awt.headless=true -cp build/MCLG.jar:build/tests "$t"
 done
 if [[ -n "${1:-}" ]]; then

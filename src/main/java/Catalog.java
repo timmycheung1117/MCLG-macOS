@@ -38,9 +38,10 @@ class Catalog extends Engine {
     static List<Hit> search(int kind,String query,int page)throws Exception{
         if(kind==0&&Loaders.type(mc).equals("vanilla"))return List.of();
         var facets=new ArrayList<List<String>>();
-        facets.add(List.of("project_type:"+types[kind]));
-        if(kind!=0||query.isBlank())facets.add(List.of("versions:"+Loaders.version(mc)));
+        facets.add(List.of("project_type:"+(kind==3?"modpack":types[kind])));
+        if(kind!=3&&(kind!=0||query.isBlank()))facets.add(List.of("versions:"+Loaders.version(mc)));
         if(kind==0){facets.add(List.of("categories:"+loader(kind)));facets.add(List.of("client_side!=unsupported"));}
+        if(kind==3)facets.add(List.of("client_side!=unsupported"));
         if(kind==1)facets.add(List.of("categories:iris"));
         var list=new ArrayList<Hit>();
         var result=api("search?limit=50&offset="+(page*50)+"&query="+enc(query)+"&facets="+enc(new Gson().toJson(facets)));
@@ -90,6 +91,11 @@ class Catalog extends Engine {
         String id(){return s(data,"id");}
         String date(){return s(data,"date_published");}
         String title(){return s(data,"version_number");}
+        String tags(String key){
+            var join=new StringJoiner(", ");
+            for(var value:data.getAsJsonArray(key))join.add(value.getAsString());
+            return join.toString();
+        }
         boolean hasRequired(){
             if(data.has("dependencies"))for(var e:data.getAsJsonArray("dependencies"))
                 if("required".equals(optional(e.getAsJsonObject(),"dependency_type")))return true;
@@ -99,6 +105,7 @@ class Catalog extends Engine {
     }
     static String loader(int k){return new String[]{Loaders.type(mc),"iris","minecraft"}[k];}
     static boolean fits(JsonObject v,int k){
+        if(k==3)return Modpacks.archive(v)!=null;
         if(!contains(v.getAsJsonArray("game_versions"),Loaders.version(mc))||!contains(v.getAsJsonArray("loaders"),loader(k)))return false;
         for(var f:v.getAsJsonArray("files"))if(s(f.getAsJsonObject(),"filename").endsWith(k==0?".jar":".zip"))return true;
         return false;
@@ -108,7 +115,7 @@ class Catalog extends Engine {
         return history(id,k,Catalog::api,true);
     }
     static List<ReleaseFile> history(String id,int k,Source source,boolean allowPreview)throws Exception{
-        var array=source.load("project/"+enc(id)+"/version?game_versions="+enc("[\""+Loaders.version(mc)+"\"]")+"&loaders="+enc("[\""+loader(k)+"\"]")).getAsJsonArray();
+        var array=source.load("project/"+enc(id)+"/version"+(k==3?"":"?game_versions="+enc("[\""+Loaders.version(mc)+"\"]")+"&loaders="+enc("[\""+loader(k)+"\"]"))).getAsJsonArray();
         var list=new ArrayList<ReleaseFile>();
         for(var x:array)if(fits(x.getAsJsonObject(),k))list.add(new ReleaseFile(x.getAsJsonObject()));
         list.sort(Comparator.comparing((ReleaseFile r)->java.time.Instant.parse(r.date())).reversed());
@@ -121,6 +128,7 @@ class Catalog extends Engine {
             list.sort(Comparator.comparing((ReleaseFile r)->java.time.Instant.parse(r.date())).reversed());
             if(!list.isEmpty())return List.of(list.get(0));
         }
+        if(list.isEmpty()&&k==3)throw new IOException("没有可下载的 .mrpack 文件");
         if(list.isEmpty())throw new Incompatible("没有适配 "+mc+" 的版本 • "+id);
         return list;
     }
@@ -367,7 +375,7 @@ class Catalog extends Engine {
             d.validate();
             if(!targets.add(d.target().toString().toLowerCase(Locale.ROOT)))throw new IOException("下载文件重名 · "+d.name());
         }
-        var pool=Executors.newFixedThreadPool(Math.min(8,downloads.size()));
+        var pool=Executors.newFixedThreadPool(Math.min(12,downloads.size()));
         var ready=new HashMap<Download,Path>();
         var old=new HashMap<String,List<Path>>();
         try{

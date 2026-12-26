@@ -3,6 +3,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.concurrent.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 class Versions extends Engine {
@@ -13,11 +14,12 @@ class Versions extends Engine {
     record Profile(String id,String loader,JsonObject vanilla,JsonObject fabric){
         String index(){return s(vanilla.getAsJsonObject("assetIndex"),"id");}
         int major(){return vanilla.has("javaVersion")?vanilla.getAsJsonObject("javaVersion").get("majorVersion").getAsInt():8;}
-        String client(){return id.equals("26.1")?"client.jar":"clients/"+id+".jar";}
+        String client(){return Modpacks.isPack(id)?"clients/packs/"+Loaders.version(id)+".jar":id.equals("26.1")?"client.jar":"clients/"+id+".jar";}
         Path dir(){return directory(id);}
     }
+    static final java.util.regex.Pattern INSTANCE=java.util.regex.Pattern.compile("[0-9]+(\\.[0-9]+){1,2}(-forge|-neoforge|-vanilla)?([+][0-9a-f]{8})?");
     static Path directory(String id){
-        if(!id.matches("[0-9]+(\\.[0-9]+){1,2}(-forge|-neoforge|-vanilla)?"))throw new IllegalArgumentException("版本号无效");
+        if(!INSTANCE.matcher(id).matches())throw new IllegalArgumentException("版本号无效");
         return id.equals("26.1")?home:base.resolve(id);
     }
     static boolean installed(String id){return id.equals("26.1")?Files.isRegularFile(cache.resolve("client.jar")):Files.isRegularFile(directory(id).resolve("installed.json"));}
@@ -35,7 +37,7 @@ class Versions extends Engine {
     static List<String> local()throws IOException{
         var result=new ArrayList<String>();if(installed("26.1"))result.add("26.1");
         if(Files.isDirectory(base))try(var paths=Files.list(base)){
-            paths.filter(p->Files.isDirectory(p,LinkOption.NOFOLLOW_LINKS)).map(p->p.getFileName().toString()).filter(id->!id.equals("26.1")&&id.matches("[0-9]+(\\.[0-9]+){1,2}(-forge|-neoforge|-vanilla)?")&&installed(id)).sorted().forEach(result::add);
+            paths.filter(p->Files.isDirectory(p,LinkOption.NOFOLLOW_LINKS)).map(p->p.getFileName().toString()).filter(id->!id.equals("26.1")&&INSTANCE.matcher(id).matches()&&installed(id)).sorted().forEach(result::add);
         }
         return result;
     }
@@ -108,24 +110,35 @@ class Versions extends Engine {
             if(entry.get("stable").getAsBoolean()){loader=s(entry,"version");break;}
         }
         if(loader==null||!loader.matches("[0-9.]+"))throw new IOException("此版本暂无稳定的 Fabric Loader");
-        var f=json(FABRIC+"loader/"+id+"/"+loader+"/profile/json").getAsJsonObject();
-        if(!s(f,"inheritsFrom").equals(id))throw new IOException("Fabric 与游戏版本不匹配");
-        for(var x:f.getAsJsonArray("libraries")){
-            var lib=x.getAsJsonObject();
-            if(!s(lib,"url").equals("https://maven.fabricmc.net/"))throw new IOException("未知 Fabric 仓库");
-            if(!lib.has("sha1"))try(var stream=get(s(lib,"url")+mavenPath(lib)+".sha1").body()){
-                String hash=new String(stream.readNBytes(128),UTF_8).strip().split("\\s+")[0];
-                if(!hash.matches("[0-9a-fA-F]{40}"))throw new IOException("Fabric 校验值无效");
-                lib.addProperty("sha1",hash);
+        return fabric(id,loader,v);
+    }
+    static Profile fabric(String id,String loader,JsonObject v)throws Exception{
+        String version=Loaders.version(id);
+        var f=json(FABRIC+"loader/"+version+"/"+loader+"/profile/json").getAsJsonObject();
+        if(!s(f,"inheritsFrom").equals(version))throw new IOException("Fabric 与游戏版本不匹配");
+        var pool=Executors.newFixedThreadPool(6);
+        var hashes=new ArrayList<Future<?>>();
+        try{
+            for(var x:f.getAsJsonArray("libraries")){
+                var lib=x.getAsJsonObject();
+                if(!s(lib,"url").equals("https://maven.fabricmc.net/"))throw new IOException("未知 Fabric 仓库");
+                if(!lib.has("sha1"))hashes.add(pool.submit(()->{
+                    try(var stream=get(s(lib,"url")+mavenPath(lib)+".sha1").body()){
+                        String hash=new String(stream.readNBytes(128),UTF_8).strip().split("\\s+")[0];
+                        if(!hash.matches("[0-9a-fA-F]{40}"))throw new IOException("Fabric 校验值无效");
+                        lib.addProperty("sha1",hash);
+                    }
+                    return null;
+                }));
             }
-        }
+            for(var hash:hashes)hash.get();
+        }finally{pool.shutdownNow();}
         return new Profile(id,loader,v,f);
     }
     static Profile install(Release release,Consumer<String> status)throws Exception{
         status.accept("查找 Fabric Loader · "+release.id);
         Profile p=resolve(release);
         prepare(p,status);
-        if(!p.id.equals("26.1"))write(p.dir().resolve("installed.json"),p);
         return p;
     }
     static boolean mac(JsonObject library){
