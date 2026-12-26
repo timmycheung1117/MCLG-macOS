@@ -1,0 +1,1 @@
+{"schemaVersion":1,"id":"mclg_mac","name":"MCLG macOS Window Compatibility","version":"1.0.0","environment":"client","mixins":["mclg.mac.json"]}

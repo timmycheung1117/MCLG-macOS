@@ -1,0 +1,299 @@
+import com.google.gson.*;
+import java.nio.file.*;
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+
+import java.util.function.Consumer;
+import java.security.*;
+import java.util.zip.*;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+class Engine {
+    static final Path support=Path.of(System.getProperty("user.home"),"Library/Application Support");
+    static final Path home=Path.of(System.getProperty("mclg.dir",support.resolve("MCLG/26.1").toString()));
+    static final Path base=System.getProperty("mclg.dir")==null?home.getParent():home.resolve("instances"),cache=home.resolve("cache");
+    static volatile Path root=home,game=root.resolve("game");
+    static volatile String mc="26.1";
+    static volatile Versions.Profile active;
+    static final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
+    static final String USER_AGENT="MCLG/"+Updates.VERSION+" (macOS Minecraft launcher)";
+    static HttpResponse<InputStream> get(String url) throws Exception {
+        var req=HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(3))
+            .header("User-Agent",USER_AGENT).build();
+        var r=http.send(req,HttpResponse.BodyHandlers.ofInputStream());
+        if(r.statusCode()!=200){r.body().close();throw new IOException("HTTP "+r.statusCode()+" • "+url);}
+        return r;
+    }
+    static byte[] resource(String name)throws IOException{
+        try(var stream=Engine.class.getResourceAsStream("/"+name)){return Objects.requireNonNull(stream,name).readAllBytes();}
+    }
+    static JsonObject metadata(String name)throws IOException{
+        return JsonParser.parseString(new String(resource(name+".json"),UTF_8)).getAsJsonObject();
+    }
+    static String s(JsonObject o,String key){return o.get(key).getAsString();}
+    static String stamp(Path p){
+        try{
+            var a=Files.readAttributes(p,java.nio.file.attribute.BasicFileAttributes.class,LinkOption.NOFOLLOW_LINKS);
+            return a.isRegularFile()?a.size()+"-"+a.lastModifiedTime()+"-"+a.fileKey():null;
+        }catch(IOException missing){return null;}
+    }
+    // Never trust a persistent stamp for executable files. Within this launcher process
+    // a changed inode, modification time or macOS change time invalidates the digest.
+    private record Verified(String hash, Object file, long size, Object modified, Object changed){}
+    private static final Map<Path,Verified> checked=Collections.synchronizedMap(
+        new LinkedHashMap<>(256,.75f,true){
+            protected boolean removeEldestEntry(Map.Entry<Path,Verified> e){return size()>2048;}
+        });
+    private static Verified fingerprint(Path p,String hash){
+        try{
+            var a=Files.readAttributes(p,"unix:isRegularFile,fileKey,size,lastModifiedTime,ctime",LinkOption.NOFOLLOW_LINKS);
+            if(!Boolean.TRUE.equals(a.get("isRegularFile"))||a.get("fileKey")==null||a.get("ctime")==null)return null;
+            return new Verified(hash,a.get("fileKey"),(Long)a.get("size"),a.get("lastModifiedTime"),a.get("ctime"));
+        }catch(IOException|UnsupportedOperationException|IllegalArgumentException e){return null;}
+    }
+    static boolean transfer(InputStream in,OutputStream out,String hash)throws Exception{
+        var digest=MessageDigest.getInstance(hash.length()==40?"SHA-1":"SHA-512");
+        byte[] buffer=new byte[64*1024];
+        for(int n;(n=in.read(buffer))!=-1;){
+            if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+            digest.update(buffer,0,n);
+            if(out!=null)out.write(buffer,0,n);
+        }
+        return HexFormat.of().formatHex(digest.digest()).equalsIgnoreCase(hash);
+    }
+    static boolean valid(Path file,String hash)throws Exception{
+        if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))return false;
+        try(var in=Files.newInputStream(file)){return transfer(in,null,hash);}
+    }
+    private static boolean copyVerified(InputStream in,Path tmp,String hash)throws Exception{
+        try(var out=new BufferedOutputStream(Files.newOutputStream(tmp),65536)){
+            return transfer(in,out,hash);
+        }
+    }
+    record FileTask(String path,String url,String hash){
+        Path target(){return cache.resolve(path);}
+        Path fetch()throws Exception{
+            var out=target();
+            boolean remember=path.startsWith("libraries/")||path.startsWith("clients/")||
+                path.equals("client.jar")||path.startsWith("assets/indexes/");
+            Verified before=remember?fingerprint(out,hash):null;
+            if(before!=null&&before.equals(checked.get(out)))return out;
+            if(valid(out,hash)){
+                if(before!=null&&before.equals(fingerprint(out,hash)))checked.put(out,before);
+                return out;
+            }
+            Files.createDirectories(out.getParent());
+            var tmp=Files.createTempFile(out.getParent(),"part",null);
+            try{
+                Path local=support.resolve("minecraft").resolve(path);
+                boolean copied=false;
+                if(Files.isRegularFile(local,LinkOption.NOFOLLOW_LINKS)){
+                    try(var in=Files.newInputStream(local)){copied=copyVerified(in,tmp,hash);}
+                    catch(IOException ignored){/* Try the original URL if the local copy is inaccessible. */}
+                }
+                if(!copied)for(int i=1;i<=3;i++){
+                    try(var in=get(url).body()){
+                        if(!copyVerified(in,tmp,hash))throw new IOException("校验失败");
+                        break;
+                    }catch(IOException e){
+                        if(i==3)throw new IOException(path+" • "+e,e);
+                        Thread.sleep(i*650L);
+                    }
+                }
+                return Files.move(tmp,out,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);
+            }finally{Files.deleteIfExists(tmp);}
+        }
+    }
+    private record Index(String digest,List<FileTask> assets){}
+    private static volatile Index recentIndex;
+    private static List<FileTask> readAssets(FileTask task)throws Exception{
+        var path=task.fetch();
+        var old=recentIndex;
+        if(old!=null&&old.digest().equals(task.hash()))return old.assets();
+        var assets=new LinkedHashMap<String,FileTask>();
+        try(var input=Files.newBufferedReader(path)){
+            var objects=JsonParser.parseReader(input).getAsJsonObject().getAsJsonObject("objects");
+            for(var entry:objects.entrySet()){
+                String h=s(entry.getValue().getAsJsonObject(),"hash");
+                if(!h.matches("[0-9a-f]{40}"))throw new IOException("无效的游戏资源索引");
+                if(assets.containsKey(h))continue;
+                String part=h.substring(0,2)+"/"+h;
+                assets.put(h,new FileTask("assets/objects/"+part,"https://resources.download.minecraft.net/"+part,h));
+            }
+        }
+        var value=new Index(task.hash(),List.copyOf(assets.values()));
+        recentIndex=value;
+        return value.assets();
+    }
+    private static void prepareFiles(FileTask index,Path stamps,Map<String,FileTask> jobs,Consumer<String> status)throws Exception{
+        var pool=Executors.newFixedThreadPool(16);
+        try{
+            // Let network transfers and library checks run while reading the asset index.
+            var results=new ExecutorCompletionService<Path>(pool);
+            var objects=pool.submit(()->readAssets(index));
+            results.submit(jobs.get("client")::fetch);
+            for(var entry:jobs.entrySet())if(!entry.getKey().equals("client"))results.submit(entry.getValue()::fetch);
+            var verified=new Properties();
+            if(Files.isRegularFile(stamps))try(var input=new BufferedInputStream(Files.newInputStream(stamps))){
+                verified.load(input);
+            }catch(IOException|IllegalArgumentException invalid){verified.clear();}
+            var pending=new ArrayList<FileTask>();
+            for(var asset:objects.get()){
+                var key=stamp(asset.target());
+                if(key!=null&&key.equals(verified.getProperty(asset.hash())))continue;
+                pending.add(asset);
+                results.submit(asset::fetch);
+            }
+            int total=jobs.size()+pending.size();
+            for(int i=1;i<=total;i++){
+                results.take().get();
+                if(i%25==0||i==total)status.accept("校验与安装   "+i+" / "+total);
+            }
+            if(!pending.isEmpty())try{
+                for(var a:pending){
+                    String key=stamp(a.target());
+                    if(key!=null)verified.setProperty(a.hash(),key);
+                }
+                Path temp=Files.createTempFile(cache,"verified-",".tmp");
+                try{
+                    try(var stream=new BufferedOutputStream(Files.newOutputStream(temp))){verified.store(stream,"MCLG asset cache");}
+                    Files.move(temp,stamps,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+                }finally{Files.deleteIfExists(temp);}
+            }catch(IOException ignored){/* Cache is optional; recheck on next launch. */}
+        }finally{pool.shutdownNow();}
+    }
+    static FileTask task(String path,JsonObject d){return new FileTask(path,s(d,"url"),s(d,"sha1"));}
+    static List<String> prepare(Consumer<String> status)throws Exception{
+        return prepare(active==null?Versions.read(mc):active,status);
+    }
+    static List<String> prepare(Versions.Profile profile,Consumer<String> status)throws Exception{
+        Path game=profile.dir().resolve("game");
+        for(String dir:List.of("mods","shaderpacks","resourcepacks","looks","natives"))Files.createDirectories(game.resolve(dir));
+        var v=profile.vanilla();var f=profile.fabric();
+        var index=v.getAsJsonObject("assetIndex");
+        status.accept("读取资源索引…");
+        var idx=task("assets/indexes/"+profile.index()+".json",index);
+        var jobs=new LinkedHashMap<String,FileTask>();
+        var fabricModules=new HashSet<String>();
+        var cp=new StringJoiner(":");
+        boolean external=Loaders.external(profile.id())&&f.has("id");
+        if(external)Loaders.addLibraries(profile,fabricModules,cp);
+        else for(var x:f.getAsJsonArray("libraries")){
+            var lib=x.getAsJsonObject();
+            fabricModules.add(s(lib,"name").replaceFirst(":[^:]+$",""));
+            String path=Versions.mavenPath(lib);
+            String hash=lib.has("sha1")?s(lib,"sha1"):"7c7f9831e9f27b303d5d08decb5f4258a9f03296";
+            jobs.put(path,new FileTask("libraries/"+path,s(lib,"url")+path,hash));
+        }
+        for(var x:v.getAsJsonArray("libraries")){
+            var lib=x.getAsJsonObject();
+            if(external&&fabricModules.contains(Loaders.module(s(lib,"name")))||fabricModules.contains(s(lib,"name").replaceFirst(":[^:]+$","")))continue;
+            if(!Versions.mac(lib)||!lib.getAsJsonObject("downloads").has("artifact"))continue;
+            var d=lib.getAsJsonObject("downloads").getAsJsonObject("artifact");
+            jobs.put(s(d,"path"),task("libraries/"+s(d,"path"),d));
+        }
+        jobs.put("client",task(profile.client(),v.getAsJsonObject("downloads").getAsJsonObject("client")));
+        jobs.values().forEach(j->cp.add(j.target().toString()));
+        prepareFiles(idx,cache.resolve("verified-"+profile.index()+".properties"),jobs,status);
+        var args=new ArrayList<String>();
+        for(var x:f.getAsJsonObject("arguments").getAsJsonArray("jvm"))args.add(external?Loaders.arg(x.getAsString(),profile,cp.toString()):x.getAsString().replace("= ","=").strip());
+        if(profile.major()>=25)args.addAll(List.of("--sun-misc-unsafe-memory-access=allow","--enable-native-access=ALL-UNNAMED"));
+        args.addAll(List.of("-XstartOnFirstThread",
+            "-Dminecraft.launcher.brand=MCLG","-Dminecraft.launcher.version="+Updates.VERSION,"-cp",cp.toString(),s(f,"mainClass")));
+        if(external)for(var x:f.getAsJsonObject("arguments").getAsJsonArray("game"))args.add(Loaders.arg(x.getAsString(),profile,cp.toString()));
+        return args;
+    }
+    static Process start(List<String> args,String name,Auth.Account account,String java,int memory)throws Exception{
+        var profile=active==null?Versions.read(mc):active;
+        java=Versions.javaFor(profile.major(),java);
+        if(account!=null)name=account.name;
+        if(account==null&&!name.matches("[a-zA-Z0-9_]{3,16}"))throw new IOException("昵称需为 3–16 位英文字母、数字或下划线");
+        var uuid=account!=null?account.id:UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(UTF_8));
+        var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name=Minecraft "+mc,"-Dmclg.player="+uuid));
+        Path dock=root.resolve("MCLG.png");
+        javax.imageio.ImageIO.write(Landscape.logo(),"png",dock.toFile());
+        cmd.add("-Xdock:icon="+dock);
+        if(Loaders.type(mc).equals("fabric")){
+        if(mc.matches("1\\.1[4-8](\\.[0-9]+)?")){
+            Path fix=root.resolve("mac-window.jar");
+            try(var zip=new ZipOutputStream(Files.newOutputStream(fix))){
+                for(String entry:List.of("fabric.mod.json","mclg.mac.json","mclg/mac/MacWindow.class")){
+                    zip.putNextEntry(new ZipEntry(entry));zip.write(resource("mac/"+entry));
+                }
+            }
+            cmd.add("-Dfabric.addMods="+fix);
+        }
+        Path looks=game.resolve("looks");
+        Path mod=game.resolve("mods/mclg-local-look.jar");
+        if(Files.exists(game.resolve("mods/mclg-local-look.jar.disabled")))mod=game.resolve("mods/mclg-local-look.jar.disabled");
+        if(!Files.exists(looks.resolve("removed"))&&(Files.exists(looks.resolve("skin.png"))||Files.exists(looks.resolve("cape.png")))){
+            Path temp=Files.createTempFile(looks,"look",".tmp");
+            try(var zip=new ZipOutputStream(Files.newOutputStream(temp))){
+                boolean named=!mc.startsWith("1.");
+                String mixin=named?"LocalLook":mc.matches("1\\.(1[4-9](\\.[0-9]+)?|20(\\.1)?)")?"LegacyLook":"RecordLook";
+                cmd.add("-Dmclg.named="+named);
+                for(String entry:List.of("fabric.mod.json","mclg/appearance/Textures.class","mclg/mixins/"+mixin+".class")){
+                    zip.putNextEntry(new ZipEntry(entry));
+                    zip.write(resource("appearance/"+entry));
+                }
+                zip.putNextEntry(new ZipEntry("mclg.mixins.json"));
+                zip.write(new Gson().toJson(Map.of("required",true,"package","mclg.mixins",
+                    "compatibilityLevel","JAVA_17","client",List.of(mixin),"injectors",Map.of("defaultRequire",1))).getBytes(UTF_8));
+                for(String type:List.of("skin","cape")){
+                    var file=looks.resolve(type+".png");
+                    if(Files.exists(file)){
+                        cmd.add("-Dmclg."+type+"=true");
+                    }
+                }
+            }
+            Files.move(temp,mod,StandardCopyOption.REPLACE_EXISTING);
+            cmd.add("-Dmclg.slim="+Files.exists(looks.resolve("slim")));
+        }else if(!Files.exists(looks.resolve("removed")))Files.deleteIfExists(mod);
+        }
+        else{
+            Path dir=game.resolve("looks");
+            boolean skin=Files.isRegularFile(dir.resolve("skin.png")),cape=Files.isRegularFile(dir.resolve("cape.png"));
+            if((skin||cape)&&!Files.exists(dir.resolve("removed"))){
+                Path jar=root.resolve("mclg-look.jar");
+                Path tmp=Files.createTempFile(root,"appearance",".tmp");
+                try{
+                    Files.write(tmp,resource("look.jar"));
+                    Files.move(tmp,jar,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+                }finally{Files.deleteIfExists(tmp);}
+                cmd.add("-Dmclg.named=true");cmd.add("-Dmclg.skin="+skin);cmd.add("-Dmclg.cape="+cape);
+                cmd.add("-Dmclg.slim="+Files.exists(dir.resolve("slim")));
+                cmd.add("-javaagent:"+jar+"="+Loaders.version(mc)+":"+Loaders.type(mc));
+            }
+        }
+        if(account!=null){
+            args=new ArrayList<>(args);
+            int cp=args.indexOf("-cp")+1;
+            args.set(cp,args.get(cp)+File.pathSeparator+Path.of(Engine.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
+            args.add(cp+1,"SessionBridge");
+        }
+        cmd.addAll(args);
+        cmd.addAll(List.of("--username",name,"--version",Loaders.external(mc)?s(profile.fabric(),"id"):Loaders.version(mc),"--gameDir",game.toString(),"--assetsDir",cache.resolve("assets").toString(),
+            "--assetIndex",profile.index(),"--uuid",uuid.toString(),"--versionType","release"));
+        if(account==null)cmd.addAll(List.of("--accessToken","0","--disableMultiplayer","--disableChat"));
+        else{
+            cmd.addAll(List.of("--clientId",account.client));
+            if(!account.xuid.isBlank())cmd.addAll(List.of("--xuid",account.xuid));
+        }
+
+        Path portable=Loaders.portableClasspath(cmd);
+        Process proc;
+        try{proc=new ProcessBuilder(cmd).directory(game.toFile()).redirectErrorStream(true).redirectOutput(root.resolve("launch.log").toFile()).start();}catch(IOException ex){Loaders.cleanup(portable);throw ex;}
+        if(portable!=null)proc.onExit().thenRun(()->Loaders.cleanup(portable));
+        if(account!=null)try(var pipe=new DataOutputStream(proc.getOutputStream())){pipe.writeUTF(account.token);}
+        try{Files.writeString(root.resolve("running.pid"),Long.toString(proc.pid()));}catch(IOException ignored){}
+        return proc;
+    }
+    public static void main(String[] args)throws Exception{
+        var opts=prepare(System.out::println);
+        if(args.length>0)System.out.println(start(opts,"MCLG_Test",null,System.getProperty("java.home")+"/bin/java",3).waitFor());
+    }
+}
