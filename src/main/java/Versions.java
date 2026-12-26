@@ -42,7 +42,7 @@ class Versions extends Engine {
         return result;
     }
     static JsonElement json(String url)throws Exception{
-        try(var stream=get(url).body()){return JsonParser.parseReader(new InputStreamReader(stream,UTF_8));}
+        try(var stream=Transfers.json(url)){return JsonParser.parseReader(new InputStreamReader(stream,UTF_8));}
     }
     static void write(Path path,Object value)throws IOException{
         Files.createDirectories(path.getParent());
@@ -112,8 +112,12 @@ class Versions extends Engine {
         if(loader==null||!loader.matches("[0-9.]+"))throw new IOException("此版本暂无稳定的 Fabric Loader");
         return fabric(id,loader,v);
     }
+    private static final Map<String,JsonObject> pinnedFabric=new ConcurrentHashMap<>();
     static Profile fabric(String id,String loader,JsonObject v)throws Exception{
         String version=Loaders.version(id);
+        String key=version+"/"+loader;
+        var saved=pinnedFabric.get(key);
+        if(saved!=null)return new Profile(id,loader,v,saved.deepCopy());
         var f=json(FABRIC+"loader/"+version+"/"+loader+"/profile/json").getAsJsonObject();
         if(!s(f,"inheritsFrom").equals(version))throw new IOException("Fabric 与游戏版本不匹配");
         var pool=Executors.newFixedThreadPool(6);
@@ -133,6 +137,7 @@ class Versions extends Engine {
             }
             for(var hash:hashes)hash.get();
         }finally{pool.shutdownNow();}
+        pinnedFabric.put(key,f.deepCopy());
         return new Profile(id,loader,v,f);
     }
     static Profile install(Release release,Consumer<String> status)throws Exception{

@@ -1,25 +1,16 @@
 import java.awt.*;
 import java.awt.event.*;
 import java.util.Random;
+import java.awt.font.FontRenderContext;
+import java.awt.geom.*;
+import java.awt.image.BufferedImage;
+import java.util.ArrayList;
 import javax.swing.*;
 
 // A fixed timeline makes the landing and explosion independent of the display refresh rate.
 final class Intro extends JPanel implements KeyEventDispatcher {
-    // M I N E C R A F T L G, each drawn on a 5 × 7 grid.
-    private static final String[] GLYPHS={
-        "10001 11011 10101 10101 10001 10001 10001",
-        "11111 00100 00100 00100 00100 00100 11111",
-        "10001 11001 11001 10101 10011 10011 10001",
-        "11111 10000 10000 11110 10000 10000 11111",
-        "01111 11000 10000 10000 10000 11000 01111",
-        "11110 10001 10001 11110 10100 10010 10001",
-        "01110 11011 10001 10001 11111 10001 10001",
-        "11111 10000 10000 11110 10000 10000 10000",
-        "11111 00100 00100 00100 00100 00100 00100",
-        "10000 10000 10000 10000 10000 10000 11111",
-        "01111 11000 10000 10111 10001 11001 01111"
-    };
-    static final double END=2.85;
+    static final double END=1.95;
+    static final double LAND=.39,BREAK=.79;
     private final Timer timer=new Timer(16,e->tick());
     private final JFrame frame;
     private final Runnable done;
@@ -35,14 +26,14 @@ final class Intro extends JPanel implements KeyEventDispatcher {
         frame.setGlassPane(this);
         setVisible(true);
         KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(this);
-        start=System.nanoTime();timer.start();
+        start=0;timer.start();
     }
     public boolean dispatchKeyEvent(KeyEvent e){
         if(!frame.isActive())return false;
         if(e.getID()==KeyEvent.KEY_PRESSED)finish();
         e.consume();return true;
     }
-    private double seconds(){return (System.nanoTime()-start)/1e9;}
+    private double seconds(){return start==0?0:(System.nanoTime()-start)/1e9;}
     private void tick(){if(seconds()>=END)finish();else repaint();}
     private void finish(){
         if(finished)return;
@@ -51,92 +42,170 @@ final class Intro extends JPanel implements KeyEventDispatcher {
         setVisible(false);
         SwingUtilities.invokeLater(done);
     }
-    protected void paintComponent(Graphics g){draw((Graphics2D)g,getWidth(),getHeight(),seconds());}
+    protected void paintComponent(Graphics g){
+        if(start==0)start=System.nanoTime();
+        draw((Graphics2D)g,getWidth(),getHeight(),seconds());
+    }
     private static double unit(double t){return Math.max(0,Math.min(1,t));}
     private static double ease(double t){t=unit(t);return t*t*(3-2*t);}
-    private static void letter(Graphics2D g,int index,double x,double y,double scale){
-        var a=(Graphics2D)g.create();
-        a.translate(Math.round(x),Math.round(y));a.scale(scale,scale);a.translate(-35,-104);
-        String grid=GLYPHS[index];
-        for(int depth=2;depth>=0;depth--){
-            for(int i=0;i<grid.length();i++){
-                if(grid.charAt(i)!='1')continue;
-                int col=i%6*14,row=i/6*14;
-                if(depth==2)Landscape.rect(a,0x102342,col-3,row-3,20,26);
-                else if(depth==1)Landscape.rect(a,index>=9?0x156688:0x6378aa,col,row+6,14,14);
-                else{
-                    Landscape.rect(a,index>=9?0x62f2dc:0xe5f1ff,col,row,14,14);
-                    if(i<6||grid.charAt(i-6)!='1')Landscape.rect(a,0xffffff,col,row,14,3);
+    private record Block(Shape face,double width,BufferedImage print){}
+    private record Fragment(Shape piece,double x,double y,double vx,double vy,double spin,double tumble){}
+    private static final Block[] letters=new Block[11];
+    private static final double[] first=new double[11],last=new double[11];
+    private static final ArrayList<Fragment> debris=new ArrayList<>();
+    private static final int[] mark={0,4,9,10};
+    static{
+        var type=new Font("HelveticaNeue-CondensedBlack",Font.PLAIN,160);
+        if(type.getFamily().equals("Dialog"))type=new Font("SansSerif",Font.BOLD,160);
+        var context=new FontRenderContext(null,true,true);
+        for(int i=0;i<letters.length;i++){
+            var shape=type.createGlyphVector(context,"MINECRAFTLG".substring(i,i+1)).getOutline();
+            var box=shape.getBounds2D();
+            var matrix=AffineTransform.getScaleInstance(109/box.getHeight(),100/box.getHeight());
+            matrix.translate(-box.getCenterX(),-box.getMaxY());
+            Shape face=matrix.createTransformedShape(shape);
+            letters[i]=new Block(face,face.getBounds2D().getWidth(),print(face,i>=9));
+        }
+        arrange(first,new int[]{0,1,2,3,4,5,6,7,8},1,10);
+        arrange(last,mark,1.36,11);
+        var rand=new Random(981);
+        for(int i=1;i<=8;i++)if(i!=4)fracture(i,rand);
+    }
+    private static void arrange(double[] positions,int[] ids,double scale,double gap){
+        double width=-gap;
+        for(int id:ids)width+=letters[id].width*scale+gap;
+        double x=-width/2;
+        for(int id:ids){
+            double w=letters[id].width*scale;
+            positions[id]=x+w/2;
+            x+=w+gap;
+        }
+    }
+    // Render the bevel at Retina resolution once, then move the rigid type as a single piece.
+    private static BufferedImage print(Shape face,boolean blue){
+        var img=new BufferedImage(480,360,BufferedImage.TYPE_INT_ARGB_PRE);
+        var a=img.createGraphics();
+        Style.smooth(a);a.scale(3,3);a.translate(80,106);
+        a.setPaint(new GradientPaint(0,-100,new Color(blue?0x193d9e:0x15181c),0,0,new Color(blue?0x0f2469:0x020406)));
+        for(int d=16;d>=1;d--){
+            a.translate(d*.29,d*.34);a.fill(face);a.translate(-d*.29,-d*.34);
+        }
+        a.setPaint(new GradientPaint(-32,-100,new Color(blue?0x4584fa:0x34393f),28,0,new Color(blue?0x1752d9:0x131619)));
+        a.fill(face);
+        a.setStroke(new BasicStroke(.85f));
+        a.setColor(new Color(255,255,255,65));a.draw(face);
+        a.dispose();return img;
+    }
+    // Cut each disappearing letter along an irregular triangular mesh. The fragments
+    // retain the real edges and counters of the original letter, including curves.
+    private static void fracture(int id,Random r){
+        var grid=new Point2D.Double[5][4];
+        double w=letters[id].width;
+        for(int j=0;j<5;j++)for(int k=0;k<4;k++){
+            grid[j][k]=new Point2D.Double(-w/2-1+(w+2)*(k+(k==0||k==3?0:r.nextDouble()*.65-.32))/3,
+                -101+j*25.5+(j==0||j==4?0:r.nextDouble()*15-7));
+        }
+        for(int j=0;j<4;j++)for(int k=0;k<3;k++){
+            var corners=new Point2D.Double[]{grid[j][k],grid[j][k+1],grid[j+1][k+1],grid[j+1][k]};
+            int side=r.nextInt(2);
+            for(int n=0;n<2;n++){
+                var cut=new Path2D.Double();
+                for(int i=0;i<3;i++){
+                    var p=corners[(side+n*2+i)%4];
+                    if(i==0)cut.moveTo(p.x,p.y);else cut.lineTo(p.x,p.y);
                 }
+                cut.closePath();
+                var piece=new Area(letters[id].face);piece.intersect(new Area(cut));
+                if(piece.isEmpty())continue;
+                var b=piece.getBounds2D();
+                double x=b.getCenterX(),y=b.getCenterY();
+                piece.transform(AffineTransform.getTranslateInstance(-x,-y));
+                debris.add(new Fragment(new Path2D.Double(piece),first[id]+x,y,
+                    first[id]*.67+x*6+r.nextGaussian()*120,-195-r.nextDouble()*485,
+                    r.nextGaussian()*10,5+r.nextDouble()*10));
             }
+        }
+    }
+    private static void shadow(Graphics2D g,double x,double height,double width){
+        var a=(Graphics2D)g.create();
+        double h=Math.max(0,height);
+        a.translate(x+6+h*.16,1);a.scale(width*.9+h*.22,7+h*.07);
+        a.setPaint(new RadialGradientPaint(0,0,1,new float[]{0,1},
+            new Color[]{new Color(20,25,32,(int)(85/(1+h*.035))),new Color(20,25,32,0)}));
+        a.fillRect(-1,-1,2,2);
+        if(h<10){
+            a.scale(.78,.36);
+            a.fillRect(-1,-1,2,2);
+        }
+        a.dispose();
+    }
+    private static void letter(Graphics2D g,int i,double x,double height,double scale,double tilt){
+        var a=(Graphics2D)g.create();
+        a.translate(x,-height-5*scale);a.rotate(tilt);a.scale(scale/3,scale/3);
+        a.drawImage(letters[i].print,-240,-318,null);
+        a.dispose();
+    }
+    private static void scatter(Graphics2D g,double t){
+        if(t<0||t>.72)return;
+        var a=(Graphics2D)g.create();
+        var base=a.getTransform();
+        double fade=1-ease((t-.21)/.46);
+        a.setComposite(AlphaComposite.SrcOver.derive((float)fade));
+        for(var bit:debris){
+            double x=bit.x+bit.vx*t,y=bit.y+bit.vy*t+820*t*t;
+            if(y>0){
+                double contact=(-bit.vy+Math.sqrt(bit.vy*bit.vy-3280*bit.y))/1640;
+                double rest=t-contact;
+                y=Math.min(0,rest*(820*rest-(bit.vy+1640*contact)*.3));
+            }
+            double side=Math.cos(bit.tumble*t);
+            a.setTransform(base);a.translate(x,y-6);a.rotate(bit.spin*t);
+            double size=1-.75*ease(t/.67);
+            a.scale(size*side,size);
+            a.setColor(side>0?new Color(0x23272c):new Color(0x697077));
+            a.fill(bit.piece);
         }
         a.dispose();
     }
     static void draw(Graphics2D graphics,int w,int h,double t){
         var g=(Graphics2D)graphics.create();
-        g.drawImage(Landscape.panorama,0,0,w,h,null);
-        g.setColor(new Color(7,20,58,78));g.fillRect(0,0,w,h);
+        Style.smooth(g);
+        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g.setPaint(new LinearGradientPaint(0,0,0,h,new float[]{0,.56f,1},
+            new Color[]{new Color(0xebecea),new Color(0xfafaf8),new Color(0xeeeeeb)}));
+        g.fillRect(0,0,w,h);
+        g.setFont(new Font("SansSerif",Font.PLAIN,12));
+        g.setColor(new Color(0x737679));
+        String hint="按任意键跳过";
+        g.drawString(hint,w-28-g.getFontMetrics().stringWidth(hint),h-24);
         double scale=Math.min(w/960.,h/600.);
-        g.translate(w/2.,h*.62);g.scale(scale,scale);
-        var random=new Random(348);
-        double impact=t-.62,blast=t-1.23;
-        double shake=impact<0?0:Math.sin(impact*76)*8*Math.exp(-impact*14);
-        g.translate(0,shake);
-        // A terraced edge gives the letters a solid landing plane.
-        for(int x=-432;x<432;x+=24){
-            int edge=432-Math.abs(x+12);
-            int drop=Math.min(50,edge/2)+random.nextInt(3)*8;
-            Landscape.rect(g,0x101f42,x,0,24,drop);
-            Landscape.rect(g,0x294676,x,0,24,drop/2);
-            Landscape.rect(g,0x5486af,x,0,24,8+random.nextInt(3)*4);
-            Landscape.rect(g,0x9bcbe4,x,-1,24,9);
-            Landscape.rect(g,0xe9faff,x,-2,24,5);
+        g.translate(w/2.,h*.5+scale*59);g.scale(scale,scale);
+        double fall=t/LAND,impact=t-LAND,blast=t-BREAK;
+        double height=t<LAND?388*(1-fall*fall):Math.abs(Math.sin(impact*19))*25*Math.exp(-impact*12);
+        double move=ease(blast/.48);
+        for(int id=0;id<9;id++)if(id==0||id==4||blast<0){
+            double x=first[id]+(last[id]-first[id])*move;
+            shadow(g,x,height,letters[id].width*(1+.36*move));
         }
-        double y=impact<0?-440*(1-Math.pow(t/.62,2)):-Math.abs(Math.sin(impact*14))*36*Math.exp(-impact*7);
-        if(impact>=0&&impact<.5){
-            for(int i=0;i<90;i++){
-                double speed=random.nextDouble()*280;
-                int size=(int)(7*(1-impact*2));
-                Landscape.rect(g,0xbfe8ff,(int)((random.nextDouble()-.5)*(750+300*impact)),(int)Math.min(0,impact*(520*impact-speed)),size,size);
-            }
-        }
-        double move=ease(blast/.67);
-        for(int n=0;n<9;n++){
-            double x=(n-4)*88;
-            if(n==0||n==4){
-                x+=(n==0?187:-55)*move;
-                letter(g,n,x,y,1+.25*move);
-            }else if(blast<0)letter(g,n,x,y,1);
-            else if(blast<1){
-                String grid=GLYPHS[n];
-                for(int i=0;i<grid.length();i++)if(grid.charAt(i)=='1'){
-                    double vx=random.nextGaussian()*230+x*.35,vy=-120-random.nextDouble()*530;
-                    double px=x+(i%6-2)*14+vx*blast,py=-98+i/6*14+vy*blast+640*blast*blast;
-                    int size=(int)(15*(1-blast));
-                    var bit=(Graphics2D)g.create();
-                    bit.translate(px,py);bit.rotate(vx*.03*blast);
-                    Landscape.rect(bit,0x253958,-size/2,3-size/2,size,size);
-                    Landscape.rect(bit,blast<.08?0xffffff:i%3==0?0xffba68:0xd7edff,-size/2,-size/2,size,size);
-                    bit.dispose();
+        if(blast<0){
+            for(int i=8;i>=0;i--)letter(g,i,first[i],height,1,0);
+        }else{
+            scatter(g,blast);
+            for(int i:mark){
+                if(i<9){
+                    letter(g,i,first[i]+(last[i]-first[i])*move,0,1+.36*move,0);
+                }else{
+                    double age=blast-(i==9?.045:.095);
+                    if(age<=0)continue;
+                    double u=unit(age/.46),lift=426*u*(1-u),s=1.36*ease(age/.19);
+                    double start=first[i==9?5:7];
+                    double x=start+(last[i]-start)*ease(u);
+                    if(age>.46)lift=Math.abs(Math.sin((age-.46)*23))*14*Math.exp(-(age-.46)*13);
+                    shadow(g,x,lift,letters[i].width*s);
+                    letter(g,i,x,lift,s,(i==9?-.22:.21)*(1-ease(u)));
                 }
             }
         }
-        if(blast>=0){
-            for(int i=0;i<2;i++){
-                double age=blast-.035-i*.065;
-                if(age<0)continue;
-                double u=unit(age/.65);
-                double lift=age>.65?Math.abs(Math.sin((age-.65)*17))*12*Math.exp(-10*(age-.65)):540*u*(1-u);
-                double x=(i==0?88:264)+(i==0?-33:-99)*ease(u);
-                letter(g,9+i,x,-lift,1.25*ease(age/.27));
-            }
-        }
-        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING,RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-        g.setFont(new Font("SansSerif",Font.PLAIN,14));
-        String skip="按任意键跳过";
-        int width=g.getFontMetrics().stringWidth(skip);
-        g.setColor(new Color(8,24,54,160));g.fillRoundRect(-width/2-18,151,width+36,34,30,30);
-        g.setColor(Color.WHITE);g.drawString(skip,-width/2,173);
         g.dispose();
     }
 }

@@ -1,0 +1,123 @@
+import java.io.*;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.*;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.zip.GZIPInputStream;
+
+// Range workers never wait on the pools that schedule whole files. Limit extra connections
+// across the launcher, even while a modpack and Minecraft are downloading together.
+final class Transfers extends Engine {
+    private static final Semaphore slots=new Semaphore(16);
+    private static final ExecutorService lanes=Executors.newFixedThreadPool(16,r->{
+        var thread=new Thread(r,"MCLG range");thread.setDaemon(true);return thread;
+    });
+    private static final java.util.concurrent.atomic.LongAdder received=new java.util.concurrent.atomic.LongAdder();
+    static long bytes(){return received.sum();}
+    private static final ScheduledExecutorService watch=Executors.newSingleThreadScheduledExecutor(r->{
+        var t=new Thread(r,"MCLG network timeout");t.setDaemon(true);return t;
+    });
+    // BodyHandlers.ofInputStream completes as soon as headers arrive. Bound stalled reads too.
+    private static final class Meter extends FilterInputStream {
+        volatile long last=System.nanoTime();
+        private final ScheduledFuture<?> deadline;
+        Meter(InputStream in){
+            super(in);
+            deadline=watch.scheduleAtFixedRate(()->{
+                if(System.nanoTime()-last>TimeUnit.SECONDS.toNanos(35))try{in.close();}catch(IOException ignored){}
+            },35,10,TimeUnit.SECONDS);
+        }
+        public int read(byte[] bytes,int offset,int length)throws IOException{
+            int n=super.read(bytes,offset,length);
+            if(n>0){received.add(n);last=System.nanoTime();}
+            return n;
+        }
+        public void close()throws IOException{deadline.cancel(false);super.close();}
+    }
+    private static final HttpClient ranges=HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
+        .connectTimeout(Duration.ofSeconds(12)).build();
+    private static HttpResponse<InputStream> request(String url,boolean pack,String range,boolean gzip)throws Exception{
+        URI uri=pack?Modpacks.source(url,false):URI.create(url);
+        for(int n=0;n<=4;n++){
+            var builder=HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3)).header("User-Agent",USER_AGENT);
+            if(range!=null)builder.header("Range","bytes="+range);
+            if(gzip)builder.header("Accept-Encoding","gzip");
+            var response=(gzip?http:ranges).send(builder.build(),HttpResponse.BodyHandlers.ofInputStream());
+            int code=response.statusCode();
+            if(code==200||range!=null&&code==206)return response;
+            response.body().close();
+            if(!pack||!Set.of(301,302,303,307,308).contains(code))throw new IOException("HTTP "+code+" · "+uri.getHost());
+            String next=response.headers().firstValue("location").orElseThrow(()->new IOException("下载地址缺失"));
+            uri=Modpacks.source(uri.resolve(next).toString(),true);
+        }
+        throw new IOException("整合包下载重定向过多");
+    }
+    static InputStream json(String url)throws Exception{
+        var r=request(url,false,null,true);
+        if(!"gzip".equalsIgnoreCase(r.headers().firstValue("Content-Encoding").orElse("")))return r.body();
+        try{return new GZIPInputStream(r.body(),32768);}
+        catch(IOException e){r.body().close();throw e;}
+    }
+    static boolean download(FileTask task,Path temp,boolean pack,boolean allowRanges)throws Exception{
+        long size=task.size();
+        int extra=size>=16L*1024*1024?7:size>=6L*1024*1024?5:size>=2L*1024*1024?3:0;
+        if(allowRanges&&extra>0&&slots.tryAcquire(extra)){
+            try{
+                try{return split(task,temp,pack,extra+1);}
+                catch(IOException failed){
+                    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+                    // A proxy may reject or rewrite Range headers. Retry as a normal GET.
+                }
+            }finally{slots.release(extra);}
+        }
+        try(var in=new Meter(request(task.url(),pack,null,false).body())){
+            return copyVerified(in,temp,task.hash());
+        }
+    }
+    private static boolean split(FileTask task,Path temp,boolean pack,int count)throws Exception{
+        long step=task.size()/count;
+        var first=request(task.url(),pack,"0-"+(step-1),false);
+        var workers=new ArrayList<Future<?>>();
+        try(var in=new Meter(first.body())){
+            if(first.statusCode()==200)return copyVerified(in,temp,task.hash());
+            try(var file=FileChannel.open(temp,StandardOpenOption.WRITE,StandardOpenOption.TRUNCATE_EXISTING)){
+                for(int i=1;i<count;i++){
+                    long from=step*i,end=i==count-1?task.size():step*(i+1);
+                    workers.add(lanes.submit(()->{
+                        for(int attempt=0;attempt<2;attempt++){
+                            try{
+                                var r=request(task.url(),pack,from+"-"+(end-1),false);
+                                try(var part=new Meter(r.body())){write(r,part,file,from,end,task.size());}
+                                break;
+                            }catch(IOException e){
+                                if(attempt!=0||!file.isOpen()||Thread.currentThread().isInterrupted())throw e;
+                            }
+                        }
+                        return null;
+                    }));
+                }
+                write(first,in,file,0,step,task.size());
+                for(var job:workers)try{job.get();}
+                catch(ExecutionException e){throw new IOException("分段传输失败",e.getCause());}
+            }finally{for(var job:workers)job.cancel(true);}
+        }
+        return valid(temp,task.hash());
+    }
+    private static void write(HttpResponse<?> response,InputStream in,FileChannel file,long pos,long end,long size)throws Exception{
+        String expected="bytes "+pos+"-"+(end-1)+"/"+size;
+        if(response.statusCode()!=206||!expected.equalsIgnoreCase(response.headers().firstValue("Content-Range").orElse("")))
+            throw new IOException("下载分段范围不符");
+        var bytes=new byte[65536];
+        for(int n;(n=in.read(bytes))!=-1;){
+            if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+            if(n>end-pos)throw new IOException("分段数据过长");
+            var block=ByteBuffer.wrap(bytes,0,n);
+            while(block.hasRemaining())pos+=file.write(block,pos);
+        }
+        if(pos!=end)throw new EOFException("分段下载不完整");
+    }
+}

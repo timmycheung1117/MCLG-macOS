@@ -207,13 +207,13 @@ final class ResourceUpdates extends Catalog {
         if(c.old()==null)return d.fetch();
         // A disabled ZIP can legitimately keep its filename across releases.
         // Fetch to cache without touching the installation, even in that case.
-        var file=new FileTask("downloads/"+d.hash(),d.url(),d.hash()).fetch();
+        var file=new FileTask("downloads/"+d.hash(),d.url(),d.hash(),d.size()).fetch();
         Catalog.check(file,d.kind());
         return file;
     }
     private static Map<Change,Path> prepare(List<Change> changes,Consumer<String> status)throws Exception{
         var files=new HashMap<Change,Path>();
-        var pool=Executors.newFixedThreadPool(Math.min(12,changes.size()));
+        var pool=Executors.newFixedThreadPool(Math.min(16,changes.size()));
         try{
             var queue=new ExecutorCompletionService<Map.Entry<Change,Path>>(pool);
             for(var change:changes)queue.submit(()->Map.entry(change,fetch(change)));

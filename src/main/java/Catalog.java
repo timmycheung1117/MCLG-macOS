@@ -22,9 +22,9 @@ class Catalog extends Engine {
         boolean keep=endpoint.startsWith("version/")||endpoint.startsWith("project/")&&!endpoint.contains("?loaders=");
         var saved=keep?recent.get(endpoint):null;
         if(saved!=null&&System.nanoTime()-saved.at()<TimeUnit.MINUTES.toNanos(2))return saved.value();
-        try(var in=get("https://api.modrinth.com/v2/"+endpoint).body()){
+        try(var in=Transfers.json("https://api.modrinth.com/v2/"+endpoint)){
             var value=JsonParser.parseReader(new InputStreamReader(in,UTF_8));
-            if(keep&&(value.isJsonObject()||value.isJsonArray()&&value.getAsJsonArray().size()<100))
+            if(keep&&(value.isJsonObject()||value.isJsonArray()&&value.getAsJsonArray().size()<600))
                 recent.put(endpoint,new Answer(System.nanoTime(),value));
             return value;
         }
@@ -132,7 +132,8 @@ class Catalog extends Engine {
         if(list.isEmpty())throw new Incompatible("没有适配 "+mc+" 的版本 • "+id);
         return list;
     }
-    record Download(String name,String url,String hash,int kind,String version){
+    record Download(String name,String url,String hash,int kind,String version,long size){
+        Download(String name,String url,String hash,int kind,String version){this(name,url,hash,kind,version,-1);}
         Path target(){return game.resolve(dirs[kind]).resolve(name);}
         void validate()throws IOException{
             if(name.isBlank()||!Path.of(name).getFileName().toString().equals(name)||name.contains("\\")||
@@ -157,7 +158,7 @@ class Catalog extends Engine {
                         return disabled;
                     }
                 }
-                p=new FileTask("downloads/"+hash,url,hash).fetch();
+                p=new FileTask("downloads/"+hash,url,hash,size).fetch();
             }
             check(p,kind);return p;
         }
@@ -183,7 +184,7 @@ class Catalog extends Engine {
             }
         }
         if(file==null)throw new IOException("未找到可用文件");
-        var result=new Download(s(file,"filename"),s(file,"url"),s(file.getAsJsonObject("hashes"),"sha512"),k,id(s(v,"id")));
+        var result=new Download(s(file,"filename"),s(file,"url"),s(file.getAsJsonObject("hashes"),"sha512"),k,id(s(v,"id")),sizeOf(file,"size"));
         result.validate();
         return result;
     }
@@ -375,12 +376,12 @@ class Catalog extends Engine {
             d.validate();
             if(!targets.add(d.target().toString().toLowerCase(Locale.ROOT)))throw new IOException("下载文件重名 · "+d.name());
         }
-        var pool=Executors.newFixedThreadPool(Math.min(12,downloads.size()));
+        var pool=Executors.newFixedThreadPool(Math.min(16,downloads.size()));
         var ready=new HashMap<Download,Path>();
         var old=new HashMap<String,List<Path>>();
         try{
             var jobs=new ExecutorCompletionService<Map.Entry<Download,Path>>(pool);
-            for(var d:downloads)jobs.submit(()->Map.entry(d,d.fetch()));
+            for(var d:downloads.stream().sorted(Comparator.comparingLong(Download::size).reversed()).toList())jobs.submit(()->Map.entry(d,d.fetch()));
             // Only inspect mod IDs, and overlap that work with network I/O.
             if(downloads.stream().anyMatch(d->d.kind()==0)){
                 Management.checkFolder(root,game.resolve("mods"));

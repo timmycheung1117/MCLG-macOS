@@ -74,10 +74,6 @@ final class Loaders extends Engine {
         String loader=pin!=null?(kind.equals("forge")?ver+"-"+pin:pin):external(id)?latest(text(repo+"maven-metadata.xml"),ver,neo):"";
         var p=new Versions.Profile(id,loader,v,empty(v));
         var client=cache.resolve(p.client());
-        var from=cache.resolve(ver.equals("26.1")?"client.jar":"clients/"+ver+".jar");
-        if(!Modpacks.isPack(id)&&!Files.exists(client)&&valid(from,s(v.getAsJsonObject("downloads").getAsJsonObject("client"),"sha1"))){
-            Files.createDirectories(client.getParent());Files.copy(from,client);
-        }
         prepare(p,status);
         if(external(id)){
             status.accept("下载并验证 "+label(id)+" "+loader);

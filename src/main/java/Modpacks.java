@@ -1,9 +1,7 @@
 import com.google.gson.*;
 import java.io.*;
 import java.net.URI;
-import java.net.http.*;
 import java.nio.file.*;
-import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
@@ -44,18 +42,6 @@ final class Modpacks extends Engine {
             throw new IOException("整合包包含不支持的下载来源 · "+host);
         return uri;
     }
-    static InputStream open(String text)throws Exception{
-        URI uri=source(text,false);
-        for(int i=0;i<=4;i++){
-            var req=HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3)).header("User-Agent",USER_AGENT).build();
-            var response=http.send(req,HttpResponse.BodyHandlers.ofInputStream());
-            if(response.statusCode()==200)return response.body();
-            response.body().close();
-            if(!Set.of(301,302,303,307,308).contains(response.statusCode()))throw new IOException("HTTP "+response.statusCode()+" · "+uri.getHost());
-            uri=source(uri.resolve(response.headers().firstValue("location").orElseThrow()).toString(),true);
-        }
-        throw new IOException("整合包下载重定向过多");
-    }
     static String digest(JsonObject file)throws IOException{
         String hash=s(file.getAsJsonObject("hashes"),"sha512").toLowerCase(Locale.ROOT);
         if(!hash.matches("[0-9a-f]{128}"))throw new IOException("整合包文件缺少有效的 SHA-512");
@@ -66,15 +52,15 @@ final class Modpacks extends Engine {
         if(file==null)throw new IOException("没有 .mrpack 文件");
         String hash=digest(file),url=s(file,"url");
         if(!"cdn.modrinth.com".equals(source(url,false).getHost()))throw new IOException("无效的整合包来源");
-        var path=new FileTask("downloads/"+hash,url,hash).fetch(true);
+        var path=new FileTask("downloads/"+hash,url,hash,sizeOf(file,"size")).fetch(true);
         try{return parse(path,hash);}
         catch(RuntimeException e){throw new IOException("整合包清单格式无效",e);}
     }
-    record Part(String name,String hash,List<String> urls){
+    record Part(String name,String hash,List<String> urls,long size){
         Path fetch()throws Exception{
             IOException failure=null;
             for(String url:urls)try{
-                return new FileTask("downloads/"+hash,url,hash).fetch(true);
+                return new FileTask("downloads/"+hash,url,hash,size).fetch(true);
             }catch(IOException failed){failure=failed;}
             throw new IOException("无法下载 "+name+" · "+failure,failure);
         }
@@ -129,7 +115,7 @@ final class Modpacks extends Engine {
                 var urls=new ArrayList<String>();
                 for(var link:file.getAsJsonArray("downloads"))urls.add(source(link.getAsString(),false).toString());
                 if(urls.isEmpty())throw new IOException("文件缺少下载地址 · "+name);
-                parts.add(new Part(name,digest(file),urls));
+                parts.add(new Part(name,digest(file),urls,sizeOf(file,"fileSize")));
             }
             var extra=new ArrayList<String>();
             long total=0;
@@ -159,11 +145,11 @@ final class Modpacks extends Engine {
         String id=pack.baseId()+"+"+UUID.randomUUID().toString().substring(0,8);
         Files.createDirectories(base);
         Path dir=Files.createDirectory(Versions.directory(id));
-        var pool=Executors.newFixedThreadPool(10);
+        var pool=Executors.newFixedThreadPool(16);
         boolean complete=false;
         try{
             var files=new LinkedHashMap<String,Future<Path>>();
-            for(var part:pack.parts())files.computeIfAbsent(part.hash(),h->pool.submit(part::fetch));
+            for(var part:pack.parts().stream().sorted(Comparator.comparingLong(Part::size).reversed()).toList())files.computeIfAbsent(part.hash(),h->pool.submit(part::fetch));
             // Workers write only to the content cache. Only this thread owns the new instance.
             names.put(id,pack.info());
             var profile=installer.prepare(id);

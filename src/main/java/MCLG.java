@@ -21,6 +21,14 @@ public class MCLG extends Style {
     JPanel deck=new JPanel(new CardLayout());
     JLabel status=label("准备就绪",13,muted),look=label("",14,green);
     JProgressBar progress=new JProgressBar();
+    final JLabel rate=hint("");
+    long lastBytes,lastTick;
+    final javax.swing.Timer meter=new javax.swing.Timer(800,e->{
+        long now=System.nanoTime(),bytes=Transfers.bytes();
+        double perSecond=(bytes-lastBytes)*1e9/Math.max(1,now-lastTick);
+        rate.setText(perSecond<=0?"":String.format(Locale.ROOT,perSecond<1048576?"%.0f KB/s":"%.1f MB/s",perSecond/(perSecond<1048576?1024:1048576)));
+        lastBytes=bytes;lastTick=now;
+    });
     JTextField name=new JTextField("Player",14),query=new JTextField(16);
     JComboBox<String> mode=new JComboBox<>(new String[]{"离线单人","微软正版登录"});
     JComboBox<Integer> memory=new JComboBox<>(new Integer[]{2,3,4,6,8,12});
@@ -107,10 +115,12 @@ public class MCLG extends Style {
     }
     <T> void work(String text,Callable<T> job,Consumer<T> done){
         if(busy){Toolkit.getDefaultToolkit().beep();return;}
+        lastBytes=Transfers.bytes();lastTick=System.nanoTime();meter.start();
         busy=true;choice.setEnabled(false);installVersion.setEnabled(false);go.setEnabled(false);message(text);progress.setVisible(true);progress.setIndeterminate(true);
         new SwingWorker<T,Void>(){
             protected T doInBackground()throws Exception{return job.call();}
             protected void done(){
+                meter.stop();rate.setText("");
                 busy=false;choice.setEnabled(true);installVersion.setEnabled(versions.getSelectedIndex()>=0);go.setEnabled(true);progress.setIndeterminate(false);progress.setVisible(false);
                 try{done.accept(get());}catch(Exception e){error(e);}
             }
@@ -150,14 +160,30 @@ public class MCLG extends Style {
         }catch(Exception e){error(e);return;}
         work("正在准备游戏…",()->{
             Management.ensureStopped(mc);
-            if(online)message("等待微软账号授权…");
-            var account=online?Auth.login(appId,frame):null;
-            if(account!=null)syncOnLaunch(account);
+            var profile=active;
+            Auth.Account account;
+            List<String> args;
+            if(online){
+                message("等待微软账号授权，同时准备游戏…");
+                var pool=Executors.newSingleThreadExecutor();
+                try{
+                    var preparation=pool.submit(()->prepare(profile,s->{}));
+                    account=Auth.login(appId,frame);
+                    syncOnLaunch(account);
+                    message("正在完成游戏准备…");
+                    preparation.get();
+                    // Recheck fingerprints after the authorization window has closed.
+                    args=prepare(profile,this::message);
+                }finally{pool.shutdownNow();}
+            }else{
+                account=null;
+                args=prepare(profile,this::message);
+            }
             if(account!=null)SwingUtilities.invokeLater(()->{
                 signedIn=null;readSkin();
                 if(account.skinUrl!=null)onlineAppearance(account.skinUrl,account.name,account.slim);
             });
-            var args=prepare(this::message);
+            message("正在启动 Minecraft…");
             var proc=start(args,player,account,bin,ram);
             message((online?account.name+"  ·  正版联机":"离线单人")+"    /    游戏运行中");
             return proc.waitFor();
@@ -468,6 +494,7 @@ public class MCLG extends Style {
             choice.setSelectedItem(mc);
         }finally{changing=false;}
         boolean present=Versions.installed(mc);
+        if(present)warm(active);
         choice.setVisible(present);
         edition.setText(present?(Modpacks.isPack(mc)?Modpacks.info(mc).title()+"  ·  "+Modpacks.info(mc).version():"Java 版    ·    "+Loaders.label(mc)+" "+active.loader()):"尚未安装游戏");
         go.setText(!present?"下载版本":mode.getSelectedIndex()==1?"登录并启动":"启动游戏");
@@ -1156,7 +1183,13 @@ public class MCLG extends Style {
             });
             tint(item,i);swatches.add(item);
         }
-        return stack(title("启动器个性化"),top,Box.createVerticalStrut(10),label("按钮颜色",17,ink),
+        var intro=new JCheckBox("打开启动器时播放开场动画",Boolean.parseBoolean(prefs.getProperty("intro","true")));
+        intro.setOpaque(false);intro.setForeground(ink);
+        intro.addActionListener(e->{
+            prefs.setProperty("intro",Boolean.toString(intro.isSelected()));
+            try{save();}catch(IOException failure){error(failure);}
+        });
+        return stack(title("启动器个性化"),top,row(intro,button("预览动画",()->new Intro(frame,()->{}).play())),label("按钮颜色",17,ink),
             hint("点击下方按钮选择颜色，修改后自动保存。"),swatches,row(button("恢复默认配色",()->{colors=defaults.clone();updateTheme();}),primary("查看首页",()->show(0))));
     }
     JPanel settings(){
@@ -1202,7 +1235,9 @@ public class MCLG extends Style {
         }
         syncVersion();show(0);
         var footer=new JPanel(new BorderLayout(12,0));footer.setBackground(white);footer.setBorder(new EmptyBorder(9,19,10,20));
-        progress.setVisible(false);progress.setPreferredSize(new Dimension(93,12));footer.add(status);footer.add(progress,BorderLayout.EAST);
+        progress.setVisible(false);progress.setPreferredSize(new Dimension(93,12));footer.add(status);
+        var activity=panel(new BorderLayout(12,0));activity.add(rate);activity.add(progress,BorderLayout.EAST);
+        footer.add(activity,BorderLayout.EAST);
         frame.getContentPane().setBackground(bg);frame.add(nav,BorderLayout.WEST);
         var main=panel(new BorderLayout());main.add(deck);main.add(footer,BorderLayout.SOUTH);frame.add(main);
         frame.addWindowFocusListener(new WindowAdapter(){public void windowGainedFocus(WindowEvent e){
@@ -1214,8 +1249,11 @@ public class MCLG extends Style {
             if(busy&&JOptionPane.showConfirmDialog(frame,"退出会中断下载。已启动的游戏将继续运行。","退出 MCLG",JOptionPane.OK_CANCEL_OPTION)!=0)return;
             try{save();}catch(Exception ex){error(ex);}System.exit(0);
         }});
-        frame.setMinimumSize(new Dimension(940,660));frame.setSize(1060,710);frame.setLocationRelativeTo(null);var intro=new Intro(frame,this::startupUpdate);
-        intro.play();frame.setVisible(true);intro.requestFocusInWindow();
+        frame.setMinimumSize(new Dimension(940,660));frame.setSize(1060,710);frame.setLocationRelativeTo(null);
+        if(Boolean.parseBoolean(prefs.getProperty("intro","true"))){
+            var intro=new Intro(frame,this::startupUpdate);
+            intro.play();frame.setVisible(true);intro.requestFocusInWindow();
+        }else{frame.setVisible(true);SwingUtilities.invokeLater(this::startupUpdate);}
     }
     public static void main(String[] args){
         System.setProperty("apple.awt.application.name","MCLG");

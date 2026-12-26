@@ -70,31 +70,57 @@ class Engine {
         if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))return false;
         try(var in=Files.newInputStream(file)){return transfer(in,null,hash);}
     }
-    private static boolean copyVerified(InputStream in,Path tmp,String hash)throws Exception{
+    static boolean copyVerified(InputStream in,Path tmp,String hash)throws Exception{
         try(var out=new BufferedOutputStream(Files.newOutputStream(tmp),65536)){
             return transfer(in,out,hash);
         }
     }
-    record FileTask(String path,String url,String hash){
+    static long sizeOf(JsonObject data,String key){
+        return data.has(key)&&!data.get(key).isJsonNull()?data.get(key).getAsLong():-1;
+    }
+    record FileTask(String path,String url,String hash,long size){
+        FileTask(String path,String url,String hash){this(path,url,hash,-1);}
         Path target(){return cache.resolve(path);}
+        boolean remember(){
+            return path.startsWith("libraries/")||path.startsWith("clients/")||path.startsWith("downloads/")||
+                path.equals("client.jar")||path.startsWith("assets/indexes/");
+        }
+        boolean unchanged(){
+            var out=target();
+            var known=checked.get(out);
+            return known!=null&&known.equals(fingerprint(out,hash));
+        }
+        // Read-only preflight. A changed file fingerprint still forces a new digest at launch.
+        boolean cached()throws Exception{
+            var out=target();
+            boolean remember=remember();
+            Verified before=remember?fingerprint(out,hash):null;
+            if(before!=null&&before.equals(checked.get(out)))return true;
+            if(!valid(out,hash))return false;
+            if(before!=null&&before.equals(fingerprint(out,hash)))checked.put(out,before);
+            return true;
+        }
         Path fetch()throws Exception{return fetch(false);}
         Path fetch(boolean packSource)throws Exception{
             var out=target();
-            boolean remember=path.startsWith("libraries/")||path.startsWith("clients/")||
-                path.startsWith("downloads/")||path.equals("client.jar")||path.startsWith("assets/indexes/");
-            Verified before=remember?fingerprint(out,hash):null;
-            if(before!=null&&before.equals(checked.get(out)))return out;
-            if(valid(out,hash)){
-                if(before!=null&&before.equals(fingerprint(out,hash)))checked.put(out,before);
-                return out;
-            }
+            boolean remember=remember();
+            if(cached())return out;
             Files.createDirectories(out.getParent());
             var tmp=Files.createTempFile(out.getParent(),"part",null);
             try{
                 Path local=support.resolve("minecraft").resolve(path);
-                if(path.startsWith("clients/packs/")){
-                    String file=out.getFileName().toString();
-                    local=cache.resolve(file.equals("26.1.jar")?"client.jar":"clients/"+file);
+                if(path.startsWith("clients/")||path.equals("client.jar")){
+                    String version=path.equals("client.jar")?"26.1":Loaders.version(out.getFileName().toString().replaceFirst("[.]jar$",""));
+                    var candidates=new ArrayList<Path>();
+                    candidates.add(cache.resolve("clients/packs/"+version+".jar"));
+                    for(String kind:Loaders.TYPES){
+                        String id=Loaders.key(version,kind);
+                        candidates.add(cache.resolve(id.equals("26.1")?"client.jar":"clients/"+id+".jar"));
+                    }
+                    candidates.add(support.resolve("minecraft/versions/"+version+"/"+version+".jar"));
+                    for(var file:candidates)if(!out.equals(file)&&Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)){
+                        local=file;break;
+                    }
                 }
                 boolean copied=false;
                 if(Files.isRegularFile(local,LinkOption.NOFOLLOW_LINKS)){
@@ -102,12 +128,12 @@ class Engine {
                     catch(IOException ignored){/* Try the original URL if the local copy is inaccessible. */}
                 }
                 if(!copied)for(int i=1;i<=3;i++){
-                    try(var in=packSource?Modpacks.open(url):get(url).body()){
-                        if(!copyVerified(in,tmp,hash))throw new IOException("校验失败");
+                    try{
+                        if(!Transfers.download(this,tmp,packSource,i==1))throw new IOException("校验失败");
                         break;
                     }catch(IOException e){
                         if(i==3)throw new IOException(path+" • "+e,e);
-                        Thread.sleep(i*650L);
+                        Thread.sleep(i*300L);
                     }
                 }
                 var original=remember?fingerprint(tmp,hash):null;
@@ -123,7 +149,9 @@ class Engine {
     private record Index(String digest,List<FileTask> assets){}
     private static volatile Index recentIndex;
     private static List<FileTask> readAssets(FileTask task)throws Exception{
-        var path=task.fetch();
+        return parseAssets(task,task.fetch());
+    }
+    private static List<FileTask> parseAssets(FileTask task,Path path)throws Exception{
         var old=recentIndex;
         if(old!=null&&old.digest().equals(task.hash()))return old.assets();
         var assets=new LinkedHashMap<String,FileTask>();
@@ -134,7 +162,7 @@ class Engine {
                 if(!h.matches("[0-9a-f]{40}"))throw new IOException("无效的游戏资源索引");
                 if(assets.containsKey(h))continue;
                 String part=h.substring(0,2)+"/"+h;
-                assets.put(h,new FileTask("assets/objects/"+part,"https://resources.download.minecraft.net/"+part,h));
+                assets.put(h,new FileTask("assets/objects/"+part,"https://resources.download.minecraft.net/"+part,h,sizeOf(entry.getValue().getAsJsonObject(),"size")));
             }
         }
         var value=new Index(task.hash(),List.copyOf(assets.values()));
@@ -154,21 +182,31 @@ class Engine {
         lastTable=new StampTable(path,key,data);
         return data;
     }
+    private static final ExecutorService scansPool=Executors.newFixedThreadPool(10,r->{
+        var t=new Thread(r,"MCLG cache scan");t.setDaemon(true);return t;
+    });
     private static void prepareFiles(FileTask index,Path stamps,Map<String,FileTask> jobs,Consumer<String> status)throws Exception{
-        var pool=Executors.newFixedThreadPool(16);
+        var pool=Executors.newFixedThreadPool(24);
         try{
             // Let network transfers and library checks run while reading the asset index.
             var results=new ExecutorCompletionService<Path>(pool);
             var objects=pool.submit(()->readAssets(index));
-            results.submit(jobs.get("client")::fetch);
-            for(var entry:jobs.entrySet())if(!entry.getKey().equals("client"))results.submit(entry.getValue()::fetch);
+            int outstanding=0;
+            var client=jobs.get("client");
+            if(!client.unchanged()){results.submit(client::fetch);outstanding++;}
+            var libraries=new ArrayList<>(jobs.values());
+            libraries.remove(client);
+            libraries.removeIf(FileTask::unchanged);
+            outstanding+=libraries.size();
+            libraries.sort(Comparator.comparingLong(FileTask::size).reversed());
+            for(var item:libraries)results.submit(item::fetch);
             var verified=assetStamps(stamps);
             var all=objects.get();
             var scans=new ArrayList<Future<List<FileTask>>>();
             // Check groups of file attributes in parallel, without queuing one task per cached object.
             for(int start=0;start<all.size();start+=256){
                 var group=all.subList(start,Math.min(start+256,all.size()));
-                scans.add(pool.submit(()->{
+                scans.add(scansPool.submit(()->{
                     var missing=new ArrayList<FileTask>();
                     for(var asset:group){
                         String key=stamp(asset.target());
@@ -178,11 +216,10 @@ class Engine {
                 }));
             }
             var pending=new ArrayList<FileTask>();
-            for(var scan:scans)for(var asset:scan.get()){
-                pending.add(asset);
-                results.submit(asset::fetch);
-            }
-            int total=jobs.size()+pending.size();
+            for(var scan:scans)pending.addAll(scan.get());
+            pending.sort(Comparator.comparingLong(FileTask::size).reversed());
+            for(var asset:pending)results.submit(asset::fetch);
+            int total=outstanding+pending.size();
             for(int i=1;i<=total;i++){
                 results.take().get();
                 if(i%25==0||i==total)status.accept("校验与安装   "+i+" / "+total);
@@ -201,13 +238,27 @@ class Engine {
             }catch(IOException ignored){/* Cache is optional; recheck on next launch. */}
         }finally{pool.shutdownNow();}
     }
-    static FileTask task(String path,JsonObject d){return new FileTask(path,s(d,"url"),s(d,"sha1"));}
+    static FileTask task(String path,JsonObject d){return new FileTask(path,s(d,"url"),s(d,"sha1"),sizeOf(d,"size"));}
     static List<String> prepare(Consumer<String> status)throws Exception{
         return prepare(active==null?Versions.read(mc):active,status);
     }
+    private static final ExecutorService preflight=Executors.newSingleThreadExecutor(r->{
+        var t=new Thread(r,"MCLG preflight");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;
+    });
+    private static Future<?> warming;
+    static synchronized void warm(Versions.Profile profile){
+        if(warming!=null)warming.cancel(true);
+        warming=preflight.submit(()->{
+            try{prepare(profile,s->{},true);}
+            catch(Exception ignored){/* The actual launch checks again and repairs missing files. */}
+        });
+    }
     static List<String> prepare(Versions.Profile profile,Consumer<String> status)throws Exception{
+        return prepare(profile,status,false);
+    }
+    private static List<String> prepare(Versions.Profile profile,Consumer<String> status,boolean warm)throws Exception{
         Path game=profile.dir().resolve("game");
-        for(String dir:List.of("mods","shaderpacks","resourcepacks","looks","natives"))Files.createDirectories(game.resolve(dir));
+        if(!warm)for(String dir:List.of("mods","shaderpacks","resourcepacks","looks","natives"))Files.createDirectories(game.resolve(dir));
         var v=profile.vanilla();var f=profile.fabric();
         var index=v.getAsJsonObject("assetIndex");
         status.accept("读取资源索引…");
@@ -232,8 +283,19 @@ class Engine {
             jobs.put(s(d,"path"),task("libraries/"+s(d,"path"),d));
         }
         jobs.put("client",task(profile.client(),v.getAsJsonObject("downloads").getAsJsonObject("client")));
+        var stamps=cache.resolve("verified-"+profile.index()+".properties");
+        if(warm){
+            jobs.get("client").cached();
+            if(idx.cached())parseAssets(idx,idx.target());
+            assetStamps(stamps);
+            for(var entry:jobs.entrySet()){
+                if(Thread.currentThread().isInterrupted())break;
+                if(!entry.getKey().equals("client"))entry.getValue().cached();
+            }
+            return List.of();
+        }
         jobs.values().forEach(j->cp.add(j.target().toString()));
-        prepareFiles(idx,cache.resolve("verified-"+profile.index()+".properties"),jobs,status);
+        prepareFiles(idx,stamps,jobs,status);
         var args=new ArrayList<String>();
         for(var x:f.getAsJsonObject("arguments").getAsJsonArray("jvm"))args.add(external?Loaders.arg(x.getAsString(),profile,cp.toString()):x.getAsString().replace("= ","=").strip());
         if(profile.major()>=25)args.addAll(List.of("--sun-misc-unsafe-memory-access=allow","--enable-native-access=ALL-UNNAMED"));
@@ -249,8 +311,13 @@ class Engine {
         if(account==null&&!name.matches("[a-zA-Z0-9_]{3,16}"))throw new IOException("昵称需为 3–16 位英文字母、数字或下划线");
         var uuid=account!=null?account.id:UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(UTF_8));
         var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name=Minecraft "+Loaders.display(mc),"-Dmclg.player="+uuid));
+        // Delay expensive top-tier compilation of one-off startup code. Keep C2 for hot game code.
+        if(profile.major()==25&&Runtime.version().feature()==25&&System.getProperty("java.vm.name","").contains("Server VM")
+            &&Files.isSameFile(Path.of(java),Path.of(System.getProperty("java.home"),"bin/java"))){
+            cmd.addAll(List.of("-Xms512M","-XX:Tier4InvocationThreshold=15000","-XX:Tier4CompileThreshold=45000","-XX:Tier4BackEdgeThreshold=120000"));
+        }
         Path dock=root.resolve("MCLG.png");
-        javax.imageio.ImageIO.write(Landscape.logo(),"png",dock.toFile());
+        if(!Files.isRegularFile(dock))javax.imageio.ImageIO.write(Landscape.logo(),"png",dock.toFile());
         cmd.add("-Xdock:icon="+dock);
         if(Loaders.type(mc).equals("fabric")){
         if(Loaders.version(mc).matches("1\\.1[4-8](\\.[0-9]+)?")){
