@@ -67,11 +67,7 @@ final class Modpacks extends Engine {
     }
     record Part(String name,String hash,List<String> urls,long size){
         Path fetch()throws Exception{
-            IOException failure=null;
-            for(String url:urls)try{
-                return new FileTask("downloads/"+hash,url,hash,size).fetch(true);
-            }catch(IOException failed){failure=failed;}
-            throw new IOException("无法下载 "+name+" · "+failure,failure);
+            return new FileTask("downloads/"+hash,urls.get(0),hash,size).fetch(true,urls);
         }
     }
     record Plan(Path archive,String hash,Info info,String version,String kind,String loader,List<Part> parts,List<String> overrides){

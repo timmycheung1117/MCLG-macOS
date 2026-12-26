@@ -24,13 +24,27 @@ public class MCLG extends Style {
     final JLabel rate=hint("");
     double averageRate;
     long lastBytes,lastTick;
+    final JButton pauseDownload=button("暂停下载",this::toggleDownload);
+    void toggleDownload(){
+        boolean suspended=!Transfers.paused();
+        Transfers.pause(suspended);
+        averageRate=0;lastTick=System.nanoTime();lastBytes=Transfers.bytes();
+        pauseDownload.setText(suspended?"继续下载":"暂停下载");
+        pauseDownload.setToolTipText(suspended?"从已保存的位置继续":"暂停本次任务中的所有下载");
+        if(suspended)rate.setText("已暂停 · 进度已保存");
+    }
     final javax.swing.Timer meter=new javax.swing.Timer(400,e->{
         long now=System.nanoTime(),bytes=Transfers.bytes();
         double perSecond=(bytes-lastBytes)*1e9/Math.max(1,now-lastTick);
         averageRate=averageRate==0?perSecond:averageRate*.65+perSecond*.35;
         if(averageRate<1)averageRate=0;
         var current=DownloadProgress.snapshot();
-        rate.setText(current.label(averageRate));
+        boolean paused=Transfers.paused();
+        pauseDownload.setVisible(current.active()||paused);
+        String sizes=DownloadProgress.format(current.done())+" / "+DownloadProgress.format(current.total());
+        rate.setText(paused?"已暂停   ·   "+sizes:current.label(averageRate));
+        rate.setToolTipText(Transfers.activity);
+        if(current.active())status.setText(paused?"已保存下载进度":Transfers.activity);
         progress.setIndeterminate(!current.active()||current.total()<=0);
         if(!progress.isIndeterminate())progress.setValue((int)(100.0*current.done()/current.total()));
         lastBytes=bytes;lastTick=now;
@@ -121,13 +135,14 @@ public class MCLG extends Style {
     }
     <T> void work(String text,Callable<T> job,Consumer<T> done){
         if(busy){Toolkit.getDefaultToolkit().beep();return;}
+        Transfers.pause(false);Transfers.activity="正在准备下载";pauseDownload.setText("暂停下载");
         DownloadProgress.reset(true);averageRate=0;
         lastBytes=Transfers.bytes();lastTick=System.nanoTime();meter.start();
         busy=true;choice.setEnabled(false);installVersion.setEnabled(false);go.setEnabled(false);message(text);progress.setVisible(true);progress.setIndeterminate(true);
         new SwingWorker<T,Void>(){
             protected T doInBackground()throws Exception{return job.call();}
             protected void done(){
-                meter.stop();DownloadProgress.reset(false);rate.setText("");
+                meter.stop();Transfers.pause(false);pauseDownload.setVisible(false);DownloadProgress.reset(false);rate.setText("");
                 busy=false;choice.setEnabled(true);installVersion.setEnabled(versions.getSelectedIndex()>=0);go.setEnabled(true);progress.setIndeterminate(false);progress.setVisible(false);
                 try{done.accept(get());}catch(Exception e){error(e);}
             }
@@ -641,11 +656,11 @@ public class MCLG extends Style {
         source.setSelectedIndex(DownloadSources.preference);
         source.addActionListener(e->{
             DownloadSources.select(source.getSelectedIndex());
-            prefs.setProperty("source",String.valueOf(DownloadSources.preference));
+            prefs.setProperty("downloadPriority",String.valueOf(DownloadSources.preference));
             try{save();}catch(IOException problem){error(problem);}
         });
-        source.setToolTipText("中国大陆优先 BMCLAPI，其他地区优先官方源。模组等使用发布方提供的下载地址。");
-        head.add(row(hint("Minecraft 下载源 · 官方 / BMCLAPI"),source),BorderLayout.EAST);
+        source.setToolTipText("自动比较文件传输速度，变慢时切换。手动优先级仅用于 Minecraft，其他资源始终自动测速。");
+        head.add(row(hint("下载源 · 官方 / BMCLAPI / MCIM"),source),BorderLayout.EAST);
         page.add(head,BorderLayout.NORTH);
         downloadsPane.addTab("模组、光影、资源包与整合包",contentPage());
         downloadsPane.addTab("Minecraft 版本",versionPage());
@@ -1301,7 +1316,7 @@ public class MCLG extends Style {
     void init()throws Exception{
         Files.createDirectories(game.resolve("looks"));
         if(Files.exists(config))try(var in=Files.newInputStream(config)){prefs.load(in);}
-        DownloadSources.preference=switch(prefs.getProperty("source","0")){case "1"->1;case "2"->2;default->0;};
+        DownloadSources.preference=switch(prefs.getProperty("downloadPriority","0")){case "1"->1;case "2"->2;default->0;};
         for(int j=0;j<4;j++)try{colors[j]=new Color(Integer.parseInt(prefs.getProperty("color"+j)));}catch(Exception ignored){}
         rail.accent=colors[3];
         if(Files.isRegularFile(wallpaper))try{setPicture(picture(wallpaper));}catch(Exception ignored){}
@@ -1334,7 +1349,10 @@ public class MCLG extends Style {
         syncVersion();show(0);
         var footer=new JPanel(new BorderLayout(12,0));footer.setBackground(white);footer.setBorder(new EmptyBorder(9,19,10,20));
         progress.setVisible(false);progress.setPreferredSize(new Dimension(93,12));footer.add(status);
-        var activity=panel(new BorderLayout(12,0));activity.add(rate);activity.add(progress,BorderLayout.EAST);
+        var activity=panel(new BorderLayout(12,0));activity.add(rate);var control=panel(new BorderLayout(10,0));control.add(progress);
+        pauseDownload.setVisible(false);pauseDownload.setBorder(new EmptyBorder(5,12,5,12));
+        pauseDownload.setToolTipText("暂停本次任务中的所有下载");
+        control.add(pauseDownload,BorderLayout.EAST);activity.add(control,BorderLayout.EAST);
         footer.add(activity,BorderLayout.EAST);
         frame.getContentPane().setBackground(bg);frame.add(nav,BorderLayout.WEST);
         var main=panel(new BorderLayout());main.add(deck);main.add(footer,BorderLayout.SOUTH);frame.add(main);
@@ -1344,7 +1362,7 @@ public class MCLG extends Style {
         recolor(frame.getContentPane());
         frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
         frame.addWindowListener(new WindowAdapter(){public void windowClosing(WindowEvent e){
-            if(busy&&JOptionPane.showConfirmDialog(frame,"退出会中断下载。已启动的游戏将继续运行。","退出 MCLG",JOptionPane.OK_CANCEL_OPTION)!=0)return;
+            if(busy&&JOptionPane.showConfirmDialog(frame,"退出会中断当前任务。重新下载相同版本时将尝试续传。已启动的游戏将继续运行。","退出 MCLG",JOptionPane.OK_CANCEL_OPTION)!=0)return;
             try{save();}catch(Exception ex){error(ex);}System.exit(0);
         }});
         frame.setMinimumSize(new Dimension(940,660));frame.setSize(1060,710);frame.setLocationRelativeTo(null);

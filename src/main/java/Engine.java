@@ -125,7 +125,8 @@ class Engine {
             return true;
         }
         Path fetch()throws Exception{return fetch(false);}
-        Path fetch(boolean packSource)throws Exception{
+        Path fetch(boolean packSource)throws Exception{return fetch(packSource,List.of());}
+        Path fetch(boolean packSource,List<String> alternatives)throws Exception{
             var out=target();
             boolean remember=remember();
             if(cached()){DownloadProgress.finish(hash);return out;}
@@ -151,14 +152,9 @@ class Engine {
                     try(var in=Files.newInputStream(local)){copied=copyVerified(in,tmp,hash);}
                     catch(IOException ignored){/* Try the original URL if the local copy is inaccessible. */}
                 }
-                if(!copied)for(int i=1;i<=3;i++){
-                    try{
-                        if(!Transfers.download(this,tmp,packSource,i==1))throw new IOException("校验失败");
-                        break;
-                    }catch(IOException e){
-                        if(i==3)throw new IOException(path+" • "+e,e);
-                        Thread.sleep(i*300L);
-                    }
+                if(!copied){
+                    Transfers.awaitResume();
+                    Transfers.download(this,tmp,packSource,alternatives);
                 }
                 var original=remember?fingerprint(tmp,hash):null;
                 Files.move(tmp,out,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE);

@@ -12,15 +12,29 @@ class VerifyProgress {
         for(String url:new String[]{"https://cdn.modrinth.com/v.jar","https://login.live.com/","http://libraries.minecraft.net/a",
                 "https://libraries.minecraft.net.example/a","https://libraries.minecraft.net/a?param=b"})
             require(DownloadSources.mirror(url)==null);
-        DownloadSources.preference=2;
-        require(DownloadSources.firstMirror(official));
-        DownloadSources.preferBackup(official,false);
-        require(!DownloadSources.firstMirror(official));
+        var game=java.util.List.of(official,DownloadSources.mirror(official));
+        DownloadSources.select(2);
+        var route=new DownloadSources.Route(game);
+        require(route.current()==1&&route.switchFrom(1,false));
+        require(new DownloadSources.Route(game).current()==0);
         DownloadSources.select(1);
-        DownloadSources.preferBackup(official,true);
-        require(DownloadSources.firstMirror(official));
-        DownloadSources.select(1);
-        require(!DownloadSources.firstMirror(official));
+        route=new DownloadSources.Route(game);
+        require(route.current()==0&&route.switchFrom(0,false));
+        require(new DownloadSources.Route(game).current()==1);
+        DownloadSources.select(0);
+        var combined=new DownloadSources.Route(java.util.List.of("https://a.invalid/test","https://b.invalid/test"));
+        combined.opened();combined.opened();
+        for(int i=0;i<2;i++)combined.received(200000);
+        require(!combined.slow(0,System.nanoTime()+3_100_000_000L));
+        combined.redirected(1,java.net.URI.create(combined.url(0)));
+        require(!combined.switchFrom(0,false));
+        combined.closed();combined.closed();
+        for(String suffix:new String[]{".jar",".zip",".mrpack"}){
+            String url="https://cdn.modrinth.com/data/abc/versions/def/item"+suffix;
+            require(DownloadSources.resourceMirror(url).equals(url.replace("cdn.modrinth.com","mod.mcimirror.top")));
+            require(DownloadSources.resourceMirror(url+"?secret=abc")==null);
+            require(DownloadSources.route(new Engine.FileTask("test",url,"a".repeat(128),1234),true,java.util.List.of(url,"https://github.com/abc")).count()==3);
+        }
         DownloadProgress.reset(true);
         DownloadProgress.plan("a",2048);
         DownloadProgress.plan("a",2048);
