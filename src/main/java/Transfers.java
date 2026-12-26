@@ -12,8 +12,8 @@ import java.util.zip.GZIPInputStream;
 // Range workers never wait on the pools that schedule whole files. Limit extra connections
 // across the launcher, even while a modpack and Minecraft are downloading together.
 final class Transfers extends Engine {
-    private static final Semaphore slots=new Semaphore(24);
-    private static final ExecutorService lanes=Executors.newFixedThreadPool(24,r->{
+    private static final Semaphore slots=new Semaphore(32);
+    private static final ExecutorService lanes=Executors.newFixedThreadPool(32,r->{
         var thread=new Thread(r,"MCLG range");thread.setDaemon(true);return thread;
     });
     private static final java.util.concurrent.atomic.LongAdder received=new java.util.concurrent.atomic.LongAdder();
@@ -40,13 +40,24 @@ final class Transfers extends Engine {
     }
     private static final HttpClient ranges=HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofSeconds(12)).build();
+    // Distribute a large asset index over a few reusable HTTP/2 connections.
+    // Only the public game object CDN uses this pool, never API or login calls.
+    private static class ObjectsCDN {
+        static final HttpClient[] clients={http,client(),client(),client()};
+        static HttpClient client(){
+            return HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(12)).build();
+        }
+    }
     private static HttpResponse<InputStream> request(String url,boolean pack,String range,boolean gzip)throws Exception{
         URI uri=pack?Modpacks.source(url,false):URI.create(url);
         for(int n=0;n<=4;n++){
             var builder=HttpRequest.newBuilder(uri).timeout(Duration.ofMinutes(3)).header("User-Agent",USER_AGENT);
             if(range!=null)builder.header("Range","bytes="+range);
             if(gzip)builder.header("Accept-Encoding","gzip");
-            var response=(range==null?http:ranges).send(builder.build(),HttpResponse.BodyHandlers.ofInputStream());
+            HttpClient client=range!=null?ranges:http;
+            if(range==null&&"resources.download.minecraft.net".equals(uri.getHost()))
+                client=ObjectsCDN.clients[url.hashCode()&3];
+            var response=client.send(builder.build(),HttpResponse.BodyHandlers.ofInputStream());
             int code=response.statusCode();
             if(code==200||range!=null&&code==206)return response;
             response.body().close();
@@ -65,8 +76,11 @@ final class Transfers extends Engine {
     static boolean download(FileTask task,Path temp,boolean pack,boolean allowRanges)throws Exception{
         long size=task.size();
         long mib=1024*1024;
-        int extra=size>=24*mib?11:size>=8*mib?7:size>=4*mib?5:size>=2*mib?3:size>=mib?1:0;
-        if(allowRanges&&extra>0&&slots.tryAcquire(extra)){
+        int wanted=size>=16*mib?16:size>=8*mib?12:size>=4*mib?8:size>=2*mib?6:size>=mib?4:size>=mib/2?2:1;
+        // Keep spare lanes useful when several large downloads overlap.
+        int extra=allowRanges?Math.min(wanted-1,slots.availablePermits()):0;
+        while(extra>0&&!slots.tryAcquire(extra))extra/=2;
+        if(extra>0){
             try{
                 try{return split(task,temp,pack,extra+1);}
                 catch(IOException failed){
@@ -126,10 +140,11 @@ final class Transfers extends Engine {
         if(response.statusCode()!=206||!expected.equalsIgnoreCase(response.headers().firstValue("Content-Range").orElse("")))
             throw new IOException("下载分段范围不符");
         var bytes=new byte[65536];
-        for(int n;(n=in.read(bytes))!=-1;){
+        var block=ByteBuffer.wrap(bytes);
+        for(int n;(n=in.readNBytes(bytes,0,bytes.length))!=0;){
             if(Thread.currentThread().isInterrupted())throw new InterruptedException();
             if(n>end-pos)throw new IOException("分段数据过长");
-            var block=ByteBuffer.wrap(bytes,0,n);
+            block.clear().limit(n);
             while(block.hasRemaining())pos+=file.write(block,pos);
         }
         if(pos!=end)throw new EOFException("分段下载不完整");

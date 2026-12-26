@@ -740,6 +740,18 @@ public class MCLG extends Style {
             list.setPreferredSize(new Dimension(576,Math.min(275,rows.getPreferredSize().height+24)));
             body.add(list);
         }
+        if(scan.kind()==0&&!scan.details().isEmpty()){
+            var report=new JTextArea(String.join("\n",scan.details()),Math.min(6,scan.details().size()+1),44);
+            report.setEditable(false);report.setCaretPosition(0);
+            var pane=new JScrollPane(report);pane.setVisible(false);
+            var show=new JCheckBox("查看全部检测结果（含前置和已停用模组）");
+            show.addActionListener(e->{
+                pane.setVisible(show.isSelected());
+                var dialog=SwingUtilities.getWindowAncestor(show);
+                dialog.pack();dialog.setLocationRelativeTo(frame);
+            });
+            body.add(show);body.add(pane);
+        }
         if(!scan.skipped().isEmpty()){
             body.add(hint("以下项目已跳过"));
             var reasons=new JTextArea(String.join("\n",scan.skipped()),Math.min(4,scan.skipped().size()+1),42);
@@ -925,7 +937,7 @@ public class MCLG extends Style {
         modList.getInputMap().put(KeyStroke.getKeyStroke("SPACE"),"flip");
         modList.getActionMap().put("flip",new AbstractAction(){public void actionPerformed(ActionEvent e){flip(modList.getSelectedIndex());}});
         var p=panel(new BorderLayout(0,12));
-        p.add(stack(title("模组管理"),counts,row(hint("筛选"),filter,button("刷新",this::refresh),button("检测更新",()->checkResources(0)),button("模组目录",()->open(game.resolve("mods"))),primary("添加模组",()->{downloadsPane.setSelectedIndex(0);show(1);}))),BorderLayout.NORTH);
+        p.add(stack(title("模组管理"),counts,row(hint("筛选"),filter,button("刷新",this::refresh),button("检测全部更新",()->checkResources(0)),button("模组目录",()->open(game.resolve("mods"))),primary("添加模组",()->{downloadsPane.setSelectedIndex(0);show(1);}))),BorderLayout.NORTH);
         var remove=button("删除模组",this::removeMod);tint(remove,2);
         modList.getInputMap().put(KeyStroke.getKeyStroke("BACK_SPACE"),"removeMod");
         modList.getActionMap().put("removeMod",new AbstractAction(){public void actionPerformed(ActionEvent e){removeMod();}});
@@ -1170,6 +1182,16 @@ public class MCLG extends Style {
             return img;
         },img->{setPicture(img);message("已应用首页背景");});
     }
+    boolean introSound(){return Boolean.parseBoolean(prefs.getProperty("introSound","true"));}
+    JCheckBox introSetting(String key,String text){
+        var toggle=new JCheckBox(text,Boolean.parseBoolean(prefs.getProperty(key,"true")));
+        toggle.setOpaque(false);toggle.setForeground(ink);
+        toggle.addActionListener(e->{
+            prefs.setProperty(key,Boolean.toString(toggle.isSelected()));
+            try{save();}catch(IOException failure){error(failure);}
+        });
+        return toggle;
+    }
     JPanel personalize(){
         thumb.setPreferredSize(new Dimension(290,170));
         var cover=panel(new FlowLayout(FlowLayout.LEFT,0,0));cover.add(thumb);
@@ -1189,13 +1211,9 @@ public class MCLG extends Style {
             });
             tint(item,i);swatches.add(item);
         }
-        var intro=new JCheckBox("打开启动器时播放开场动画",Boolean.parseBoolean(prefs.getProperty("intro","true")));
-        intro.setOpaque(false);intro.setForeground(ink);
-        intro.addActionListener(e->{
-            prefs.setProperty("intro",Boolean.toString(intro.isSelected()));
-            try{save();}catch(IOException failure){error(failure);}
-        });
-        return stack(title("启动器个性化"),top,row(intro,button("预览动画",()->new Intro(frame,()->{}).play())),label("按钮颜色",17,ink),
+        return stack(title("启动器个性化"),top,row(introSetting("intro","打开启动器时播放开场动画"),
+            introSetting("introSound","开场动画音效"),button("预览动画",()->new Intro(frame,introSound(),()->{}).play())),
+            label("按钮颜色",17,ink),
             hint("点击下方按钮选择颜色，修改后自动保存。"),swatches,row(button("恢复默认配色",()->{colors=defaults.clone();updateTheme();}),primary("查看首页",()->show(0))));
     }
     JPanel settings(){
@@ -1257,7 +1275,7 @@ public class MCLG extends Style {
         }});
         frame.setMinimumSize(new Dimension(940,660));frame.setSize(1060,710);frame.setLocationRelativeTo(null);
         if(Boolean.parseBoolean(prefs.getProperty("intro","true"))){
-            var intro=new Intro(frame,this::startupUpdate);
+            var intro=new Intro(frame,introSound(),this::startupUpdate);
             intro.play();frame.setVisible(true);intro.requestFocusInWindow();
         }else{frame.setVisible(true);SwingUtilities.invokeLater(this::startupUpdate);}
     }

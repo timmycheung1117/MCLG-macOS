@@ -114,10 +114,58 @@ class VerifyResourceUpdates {
             System.out.println("PASS scope, idle, selection, activation, new dependencies, same filename, backups, config, stale detection, conflicts, rollback");
         }
     }
+    static void allMods()throws Exception{
+        var fixture=new Fixture();
+        Versions.select("26.1");
+        Path saved=Engine.game;
+        Engine.game=Files.createDirectories(saved.resolve("full-inventory"));
+        try{
+            var lib=fixture.previous("baseLib",0,false,false);
+            var child=fixture.previous("child",0,true,false,Fixture.need("baseLib"));
+            var parentHash=Engine.scanHash(child);
+            fixture.latest.put(parentHash,fixture.current.get(parentHash));
+            var libHash=Engine.scanHash(lib);
+            for(int i=0;i<118;i++){
+                var item=fixture.previous("extra"+i,0,true,false,Fixture.need("baseLib"));
+                String sha=Engine.scanHash(item);
+                fixture.latest.put(sha,fixture.current.get(sha));
+            }
+            // An installed dependency remains a separate update even if its parent is current.
+            var result=fixture.scan(0);
+            require(result.checked()==120&&result.details().size()==120&&result.skipped().isEmpty(),"multi-batch coverage");
+            require(result.offers().size()==1&&result.offers().get(0).main().old().path().equals(lib)
+                    &&!result.offers().get(0).main().enable(),"standalone disabled dependency");
+            fixture.latest.remove(libHash);
+            require(fixture.scan(0).offers().size()==1,"missing batch item recovered from history");
+            var original=Files.readAllBytes(child);
+            var stamp=Files.getLastModifiedTime(child);original[0]^=1;
+            Files.write(child,original);Files.setLastModifiedTime(child,stamp);
+            require(!Engine.scanHash(child).equals(parentHash),"stale content fingerprint");
+            var broken=new ResourceUpdates.Index(){
+                public JsonObject lookup(List<String> hashes,int kind,boolean latest)throws IOException{
+                    if(hashes.contains(libHash)&&latest)throw new IOException("one failed batch");
+                    return fixture.lookup(hashes,kind,latest);
+                }
+                public JsonElement load(String path)throws Exception{return fixture.load(path);}
+            };
+            var partial=ResourceUpdates.check(0,broken,x->{});
+            require(partial.checked()==120&&partial.details().size()+partial.skipped().size()==120
+                &&partial.details().size()>=69&&partial.skipped().stream().anyMatch(x->x.contains("baseLib")&&x.contains("查询失败")),
+                "failed batch reported, others complete");
+            Path component=Engine.game.resolve("component.jar");
+            Engine.ensureComponent(component,original);
+            Files.setLastModifiedTime(component,stamp);
+            Engine.ensureComponent(component,original);
+            require(stamp.equals(Files.getLastModifiedTime(component)),"unchanged component rewritten");
+            Files.writeString(component,"damaged");Engine.ensureComponent(component,original);
+            require(Arrays.equals(Files.readAllBytes(component),original),"component repair");
+            System.out.println("PASS all 120 mods, independent dependencies, fallback, partial failure and component reuse");
+        }finally{Engine.game=saved;}
+    }
     public static void main(String[] args)throws Exception{
         Path dir=Files.createTempDirectory("mclg-updates");
         System.setProperty("mclg.dir",dir.toString());
-        try{new Fixture().run();}
+        try{new Fixture().run();allMods();}
         finally{try(var walk=Files.walk(dir)){for(Path f:walk.sorted(Comparator.reverseOrder()).toList())Files.delete(f);}}
     }
 }

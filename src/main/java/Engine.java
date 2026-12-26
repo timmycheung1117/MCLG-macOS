@@ -61,15 +61,34 @@ class Engine {
         }catch(IOException|UnsupportedOperationException|IllegalArgumentException e){return null;}
     }
     private static final ThreadLocal<byte[]> bufferPool=ThreadLocal.withInitial(()->new byte[65536]);
+    // Share the in-process digest cache between update scans. Installation still
+    // verifies the actual bytes again before replacing a file.
+    static String scanHash(Path path)throws Exception{
+        var saved=checked.get(path);
+        if(saved!=null&&saved.hash().length()==128&&saved.equals(fingerprint(path,saved.hash())))return saved.hash();
+        var before=fingerprint(path,"");
+        String hash;
+        try(var in=Files.newInputStream(path,LinkOption.NOFOLLOW_LINKS)){
+            hash=digest(in,null,"SHA-512");
+        }
+        if(before!=null){
+            if(!before.equals(fingerprint(path,"")))throw new IOException("检测期间文件已改变");
+            checked.put(path,new Verified(hash,before.file(),before.size(),before.modified(),before.changed()));
+        }
+        return hash;
+    }
     static boolean transfer(InputStream in,OutputStream out,String hash)throws Exception{
-        var digest=MessageDigest.getInstance(hash.length()==40?"SHA-1":"SHA-512");
+        return digest(in,out,hash.length()==40?"SHA-1":"SHA-512").equalsIgnoreCase(hash);
+    }
+    private static String digest(InputStream in,OutputStream out,String algorithm)throws Exception{
+        var digest=MessageDigest.getInstance(algorithm);
         byte[] buffer=bufferPool.get();
         for(int n;(n=in.read(buffer))!=-1;){
             if(Thread.currentThread().isInterrupted())throw new InterruptedException();
             digest.update(buffer,0,n);
             if(out!=null)out.write(buffer,0,n);
         }
-        return HexFormat.of().formatHex(digest.digest()).equalsIgnoreCase(hash);
+        return HexFormat.of().formatHex(digest.digest());
     }
     static boolean valid(Path file,String hash)throws Exception{
         if(!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS))return false;
@@ -201,22 +220,29 @@ class Engine {
     private static final ExecutorService scansPool=Executors.newFixedThreadPool(10,r->{
         var t=new Thread(r,"MCLG cache scan");t.setDaemon(true);return t;
     });
-    private static List<FileTask> missingAssets(List<Asset> all,StampTable verified)throws Exception{
-        var groups=new ArrayList<Callable<List<FileTask>>>();
+    private static List<Future<List<FileTask>>> scanAssets(List<Asset> all,StampTable verified){
+        var groups=new ArrayList<Future<List<FileTask>>>();
         for(int start=0;start<all.size();start+=192){
             var group=all.subList(start,Math.min(start+192,all.size()));
-            groups.add(()->{
+            groups.add(scansPool.submit(()->{
                 var missing=new ArrayList<FileTask>();
                 for(var asset:group){
                     if(Thread.currentThread().isInterrupted())throw new InterruptedException();
                     if(!verified.matches(asset))missing.add(asset.task());
                 }
                 return missing;
-            });
+            }));
         }
+        return groups;
+    }
+    private static List<FileTask> collectScans(List<Future<List<FileTask>>> groups)throws Exception{
         var pending=new ArrayList<FileTask>();
-        for(var scan:scansPool.invokeAll(groups))pending.addAll(scan.get());
-        return pending;
+        try{
+            for(var scan:groups)pending.addAll(scan.get());
+            return pending;
+        }finally{
+            for(var scan:groups)if(!scan.isDone())scan.cancel(true);
+        }
     }
     private static void prepareFiles(FileTask index,Path stamps,Map<String,FileTask> jobs,Consumer<String> status)throws Exception{
         var pool=Executors.newFixedThreadPool(32);
@@ -224,8 +250,11 @@ class Engine {
             // Let network transfers and library checks run while reading the asset index.
             var results=new ExecutorCompletionService<Path>(pool);
             var old=recentIndex;
-            Future<List<Asset>> objects=old!=null&&old.digest().equals(index.hash())&&index.unchanged()
-                ?CompletableFuture.completedFuture(old.assets()):pool.submit(()->readAssets(index));
+            // Start cached object scans immediately, in parallel with library stat calls.
+            boolean ready=old!=null&&old.digest().equals(index.hash())&&index.unchanged();
+            Future<List<Asset>> objects=ready?null:pool.submit(()->readAssets(index));
+            var verified=assetStamps(stamps);
+            var groups=ready?scanAssets(old.assets(),verified):null;
             int outstanding=0;
             var client=jobs.get("client");
             if(!client.unchanged()){results.submit(client::fetch);outstanding++;}
@@ -235,8 +264,7 @@ class Engine {
             outstanding+=libraries.size();
             libraries.sort(Comparator.comparingLong(FileTask::size).reversed());
             for(var item:libraries)results.submit(item::fetch);
-            var verified=assetStamps(stamps);
-            var pending=missingAssets(objects.get(),verified);
+            var pending=collectScans(ready?groups:scanAssets(objects.get(),verified));
             pending.sort(Comparator.comparingLong(FileTask::size).reversed());
             for(var asset:pending)results.submit(asset::fetch);
             int total=outstanding+pending.size();
@@ -293,7 +321,7 @@ class Engine {
             fabricModules.add(s(lib,"name").replaceFirst(":[^:]+$",""));
             String path=Versions.mavenPath(lib);
             String hash=lib.has("sha1")?s(lib,"sha1"):"7c7f9831e9f27b303d5d08decb5f4258a9f03296";
-            jobs.put(path,new FileTask("libraries/"+path,s(lib,"url")+path,hash));
+            jobs.put(path,new FileTask("libraries/"+path,s(lib,"url")+path,hash,sizeOf(lib,"size")));
         }
         for(var x:v.getAsJsonArray("libraries")){
             var lib=x.getAsJsonObject();
@@ -307,10 +335,16 @@ class Engine {
         if(warm){
             // Local disk only. Cancellation propagates to scans when switching instances.
             var checks=new ArrayList<Callable<Boolean>>();
+            checks.add(()->{
+                if(!idx.cached())return false;
+                parseAssets(idx,idx.target());
+                assetStamps(stamps);
+                return true;
+            });
             jobs.values().stream().sorted(Comparator.comparingLong(FileTask::size).reversed())
                 .forEach(job->checks.add(job::cached));
-            scansPool.invokeAll(checks);
-            if(idx.cached())missingAssets(parseAssets(idx,idx.target()),assetStamps(stamps));
+            if(scansPool.invokeAll(checks).get(0).get())
+                collectScans(scanAssets(parseAssets(idx,idx.target()),assetStamps(stamps)));
             return List.of();
         }
         jobs.values().forEach(j->cp.add(j.target().toString()));
@@ -322,6 +356,24 @@ class Engine {
             "-Dminecraft.launcher.brand=MCLG","-Dminecraft.launcher.version="+LAUNCHER_VERSION,"-cp",cp.toString(),s(f,"mainClass")));
         if(external)for(var x:f.getAsJsonObject("arguments").getAsJsonArray("game"))args.add(Loaders.arg(x.getAsString(),profile,cp.toString()));
         return args;
+    }
+    // Keep loader caches valid when a bundled component has not changed.
+    static void ensureComponent(Path file,byte[] bytes)throws IOException{
+        if(Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS)&&Files.size(file)==bytes.length){
+            try(var input=Files.newInputStream(file,LinkOption.NOFOLLOW_LINKS)){
+                if(Arrays.equals(input.readNBytes(bytes.length+1),bytes))return;
+            }
+        }
+        var temp=Files.createTempFile(file.getParent(),"component-",".tmp");
+        try{
+            Files.write(temp,bytes);
+            Files.move(temp,file,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+        }finally{Files.deleteIfExists(temp);}
+    }
+    private static ZipEntry componentEntry(String name){
+        var entry=new ZipEntry(name);
+        entry.setTime(0);
+        return entry;
     }
     static Process start(List<String> args,String name,Auth.Account account,String java,int memory)throws Exception{
         var profile=active==null?Versions.read(mc):active;
@@ -341,29 +393,31 @@ class Engine {
         if(Loaders.type(mc).equals("fabric")){
         if(Loaders.version(mc).matches("1\\.1[4-8](\\.[0-9]+)?")){
             Path fix=root.resolve("mac-window.jar");
-            try(var zip=new ZipOutputStream(Files.newOutputStream(fix))){
+            var bytes=new ByteArrayOutputStream();
+            try(var zip=new ZipOutputStream(bytes)){
                 for(String entry:List.of("fabric.mod.json","mclg.mac.json","mclg/mac/MacWindow.class")){
-                    zip.putNextEntry(new ZipEntry(entry));zip.write(resource("mac/"+entry));
+                    zip.putNextEntry(componentEntry(entry));zip.write(resource("mac/"+entry));
                 }
             }
+            ensureComponent(fix,bytes.toByteArray());
             cmd.add("-Dfabric.addMods="+fix);
         }
         Path looks=game.resolve("looks");
         Path mod=game.resolve("mods/mclg-local-look.jar");
         if(Files.exists(game.resolve("mods/mclg-local-look.jar.disabled")))mod=game.resolve("mods/mclg-local-look.jar.disabled");
         if(!Files.exists(looks.resolve("removed"))&&(Files.exists(looks.resolve("skin.png"))||Files.exists(looks.resolve("cape.png")))){
-            Path temp=Files.createTempFile(looks,"look",".tmp");
-            try(var zip=new ZipOutputStream(Files.newOutputStream(temp))){
+            var bytes=new ByteArrayOutputStream();
+            try(var zip=new ZipOutputStream(bytes)){
                 boolean named=!mc.startsWith("1.");
                 String mixin=named?"LocalLook":Loaders.version(mc).matches("1\\.(1[4-9](\\.[0-9]+)?|20(\\.1)?)")?"LegacyLook":"RecordLook";
                 cmd.add("-Dmclg.named="+named);
                 for(String entry:List.of("fabric.mod.json","mclg/appearance/Textures.class","mclg/mixins/"+mixin+".class")){
-                    zip.putNextEntry(new ZipEntry(entry));
+                    zip.putNextEntry(componentEntry(entry));
                     zip.write(resource("appearance/"+entry));
                 }
-                zip.putNextEntry(new ZipEntry("mclg.mixins.json"));
-                zip.write(new Gson().toJson(Map.of("required",true,"package","mclg.mixins",
-                    "compatibilityLevel","JAVA_17","client",List.of(mixin),"injectors",Map.of("defaultRequire",1))).getBytes(UTF_8));
+                zip.putNextEntry(componentEntry("mclg.mixins.json"));
+                zip.write(new Gson().toJson(new TreeMap<>(Map.of("required",true,"package","mclg.mixins",
+                    "compatibilityLevel","JAVA_17","client",List.of(mixin),"injectors",Map.of("defaultRequire",1)))).getBytes(UTF_8));
                 for(String type:List.of("skin","cape")){
                     var file=looks.resolve(type+".png");
                     if(Files.exists(file)){
@@ -371,7 +425,7 @@ class Engine {
                     }
                 }
             }
-            Files.move(temp,mod,StandardCopyOption.REPLACE_EXISTING);
+            ensureComponent(mod,bytes.toByteArray());
             cmd.add("-Dmclg.slim="+Files.exists(looks.resolve("slim")));
         }else if(!Files.exists(looks.resolve("removed")))Files.deleteIfExists(mod);
         }
@@ -380,11 +434,7 @@ class Engine {
             boolean skin=Files.isRegularFile(dir.resolve("skin.png")),cape=Files.isRegularFile(dir.resolve("cape.png"));
             if((skin||cape)&&!Files.exists(dir.resolve("removed"))){
                 Path jar=root.resolve("mclg-look.jar");
-                Path tmp=Files.createTempFile(root,"appearance",".tmp");
-                try{
-                    Files.write(tmp,resource("look.jar"));
-                    Files.move(tmp,jar,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
-                }finally{Files.deleteIfExists(tmp);}
+                ensureComponent(jar,resource("look.jar"));
                 cmd.add("-Dmclg.named=true");cmd.add("-Dmclg.skin="+skin);cmd.add("-Dmclg.cape="+cape);
                 cmd.add("-Dmclg.slim="+Files.exists(dir.resolve("slim")));
                 cmd.add("-javaagent:"+jar+"="+Loaders.version(mc)+":"+Loaders.type(mc));

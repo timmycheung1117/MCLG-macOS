@@ -16,6 +16,9 @@ final class ResourceUpdates extends Catalog {
     interface Index extends Source {
         JsonObject lookup(List<String> hashes,int kind,boolean latest)throws Exception;
     }
+    private static class RateLimit extends IOException{
+        RateLimit(){super("Modrinth 请求频繁，请稍后重试。");}
+    }
     static final Index MODRINTH=new Index(){
         public JsonElement load(String endpoint)throws Exception{return api(endpoint);}
         public JsonObject lookup(List<String> hashes,int kind,boolean latest)throws Exception{
@@ -28,12 +31,16 @@ final class ResourceUpdates extends Catalog {
                 body.add("version_types",new Gson().toJsonTree(List.of("release")));
             }
             var request=HttpRequest.newBuilder(URI.create("https://api.modrinth.com/v2/version_files"+(latest?"/update":"")))
-                .header("User-Agent",USER_AGENT).header("Content-Type","application/json")
+                .header("User-Agent",USER_AGENT).header("Content-Type","application/json").header("Accept-Encoding","gzip")
                 .timeout(Duration.ofSeconds(45)).POST(HttpRequest.BodyPublishers.ofString(body.toString())).build();
-            var res=http.send(request,HttpResponse.BodyHandlers.ofString(UTF_8));
-            if(res.statusCode()==429)throw new IOException("Modrinth 请求频繁，请稍后重试。");
+            var res=http.send(request,HttpResponse.BodyHandlers.ofByteArray());
+            if(res.statusCode()==429)throw new RateLimit();
             if(res.statusCode()!=200)throw new IOException("Modrinth 检测更新失败，HTTP "+res.statusCode()+"。请稍后重试。");
-            return JsonParser.parseString(res.body()).getAsJsonObject();
+            var raw=new ByteArrayInputStream(res.body());
+            boolean gzip="gzip".equalsIgnoreCase(res.headers().firstValue("Content-Encoding").orElse(""));
+            try(var input=gzip?new java.util.zip.GZIPInputStream(raw):raw){
+                return JsonParser.parseReader(new InputStreamReader(input,UTF_8)).getAsJsonObject();
+            }
         }
     };
     record Local(Path path,boolean enabled,String hash){
@@ -51,7 +58,7 @@ final class ResourceUpdates extends Catalog {
     record Offer(String current,String next,List<Change> files){
         Change main(){return files.get(0);}
     }
-    record Scan(String instance,Path directory,int kind,int checked,List<Offer> offers,List<String> skipped){
+    record Scan(String instance,Path directory,int kind,int checked,List<Offer> offers,List<String> skipped,List<String> details){
         void verify()throws IOException{
             if(!mc.equals(instance)||!game.equals(directory))throw new IOException("游戏实例已切换，请重新检测。");
             Management.ensureStopped(instance);
@@ -67,6 +74,7 @@ final class ResourceUpdates extends Catalog {
     }
     private static List<Local> inventory(int kind,List<String> skipped,Consumer<String> status)throws Exception{
         var found=new ArrayList<Local>();
+        var pathsToHash=new LinkedHashMap<Path,Boolean>();
         for(boolean enabled:new boolean[]{true,false}){
             if(!enabled&&kind==0)break;
             Path dir=kind==0?game.resolve(dirs[0]):Management.location(game,kind,enabled);
@@ -75,7 +83,7 @@ final class ResourceUpdates extends Catalog {
             try(var paths=Files.list(dir)){
                 for(var p:paths.sorted().toList()){
                     String n=p.getFileName().toString().toLowerCase(Locale.ROOT);
-                    if(n.startsWith(".")||Files.isSymbolicLink(p))continue;
+                    if(Files.isSymbolicLink(p)||n.startsWith("._")||kind!=0&&n.startsWith("."))continue;
                     if(kind==0){
                         if(!n.matches(".+\\.jar(\\.disabled)?")||n.matches("mclg-local-look\\.jar(\\.disabled)?"))continue;
                     }else if(Files.isDirectory(p,NOFOLLOW_LINKS)){
@@ -83,12 +91,24 @@ final class ResourceUpdates extends Catalog {
                         continue;
                     }else if(!n.endsWith(".zip"))continue;
                     if(!Files.isRegularFile(p,NOFOLLOW_LINKS))continue;
-                    if(found.size()%10==0)status.accept("正在识别"+labels[kind]+"文件   ·   "+(found.size()+1));
-                    try{found.add(new Local(p,enabled&&!n.endsWith(".disabled"),sha(p)));}
-                    catch(IOException unreadable){skipped.add(p.getFileName()+" · 文件不可读");}
+                    pathsToHash.put(p,enabled&&!n.endsWith(".disabled"));
                 }
             }
         }
+        var pool=Executors.newFixedThreadPool(Math.min(6,Runtime.getRuntime().availableProcessors()));
+        try{
+            var jobs=new LinkedHashMap<Path,Future<Local>>();
+            pathsToHash.forEach((path,on)->jobs.put(path,pool.submit(()->new Local(path,on,scanHash(path)))));
+            int count=0;
+            for(var entry:jobs.entrySet()){
+                if(count++%10==0)status.accept("正在识别"+labels[kind]+"文件   ·   "+count+" / "+jobs.size());
+                try{found.add(entry.getValue().get());}
+                catch(ExecutionException unreadable){
+                    if(!(unreadable.getCause() instanceof IOException))throw unreadable;
+                    skipped.add(entry.getKey().getFileName()+" · 文件不可读或已更改");
+                }
+            }
+        }finally{pool.shutdownNow();}
         return found;
     }
     private static boolean containsFile(JsonObject v,String hash){
@@ -107,6 +127,61 @@ final class ResourceUpdates extends Catalog {
     private static JsonObject row(JsonObject rows,String key){
         var x=rows.get(key);return x!=null&&x.isJsonObject()?x.getAsJsonObject():null;
     }
+    private record Batch(boolean latest,List<String> hashes,JsonObject data,String error){}
+    private static Batch lookupBatch(Index index,List<String> hashes,int kind,boolean latest)throws Exception{
+        try{return new Batch(latest,hashes,index.lookup(hashes,kind,latest),null);}
+        catch(IOException e){
+            if(!(e instanceof RateLimit)){
+                try{return new Batch(latest,hashes,index.lookup(hashes,kind,latest),null);}
+                catch(IOException retry){e=retry;}
+            }
+            return new Batch(latest,hashes,null,e instanceof RateLimit?e.getMessage():"查询失败，请重试");
+        }
+    }
+    // Each scan shares identical dependency requests, including concurrent ones.
+    // Never cache the set of updates across scans.
+    private static final class Metadata implements Source {
+        final Index index;
+        final Semaphore slots=new Semaphore(6);
+        final ConcurrentMap<String,FutureTask<JsonElement>> requests=new ConcurrentHashMap<>();
+        final Map<String,JsonObject> releases=new HashMap<>();
+        final Map<String,JsonObject> metadata=new ConcurrentHashMap<>();
+        public JsonObject metadata(String type,String key){return metadata.get(type+"/"+key);}
+        // Combine sibling lookups across every candidate update, not just one tree.
+        void prefetch(ExecutorService pool,Set<String> projects,Set<String> versions)throws Exception{
+            var tasks=new ArrayList<Callable<Void>>();
+            for(String type:List.of("project","version")){
+                var ids=List.copyOf(type.equals("project")?projects:versions);
+                for(int i=0;i<ids.size();i+=40){
+                    var batch=new LinkedHashSet<>(ids.subList(i,Math.min(i+40,ids.size())));
+                    tasks.add(()->{
+                        try{
+                            var values=Catalog.lookup(this,type,batch);
+                            for(var key:batch)metadata.put(type+"/"+key,values.get(key));
+                        }catch(IOException unavailable){/* Resolve individually during planning. */}
+                        return null;
+                    });
+                }
+            }
+            for(var job:pool.invokeAll(tasks))job.get();
+        }
+        final int kind;
+        Metadata(Index index,int kind){this.index=index;this.kind=kind;}
+        public JsonObject latest(String project,int type){return kind==type?releases.get(project):null;}
+        public JsonElement load(String endpoint)throws Exception{
+            var job=requests.computeIfAbsent(endpoint,key->new FutureTask<>(()->{
+                slots.acquire();
+                try{return index.load(key);}finally{slots.release();}
+            }));
+            job.run();
+            try{return job.get();}
+            catch(ExecutionException failure){
+                if(failure.getCause() instanceof Exception cause)throw cause;
+                throw failure;
+            }
+        }
+    }
+    private record Result(Offer offer,String message,boolean skipped){}
     static Scan check(int kind,Index index,Consumer<String> status)throws Exception{
         String instance=mc;Path where=game;
         Management.ensureStopped(instance);
@@ -114,68 +189,124 @@ final class ResourceUpdates extends Catalog {
         var local=inventory(kind,skipped,status);
         var hashes=local.stream().map(Local::hash).distinct().toList();
         var current=new JsonObject();var updates=new JsonObject();
-        var pool=Executors.newFixedThreadPool(2);
+        var failed=new HashMap<String,String>();
+        var pool=Executors.newFixedThreadPool(6);
         try{
+            var batches=new ExecutorCompletionService<Batch>(pool);
+            int count=0;
             for(int offset=0;offset<hashes.size();offset+=50){
                 var slice=hashes.subList(offset,Math.min(offset+50,hashes.size()));
-                status.accept("正在向 Modrinth 检测"+labels[kind]+"更新   "+(offset+slice.size())+" / "+hashes.size());
-                var before=pool.submit(()->index.lookup(slice,kind,false));
-                var after=pool.submit(()->index.lookup(slice,kind,true));
-                before.get().entrySet().forEach(e->current.add(e.getKey(),e.getValue()));
-                after.get().entrySet().forEach(e->updates.add(e.getKey(),e.getValue()));
+                for(boolean latest:new boolean[]{false,true}){
+                    batches.submit(()->lookupBatch(index,slice,kind,latest));count++;
+                }
+            }
+            for(int i=0;i<count;i++){
+                status.accept("正在核对 "+local.size()+" 个"+labels[kind]+"文件    ·    批次 "+(i+1)+" / "+count);
+                var batch=batches.take().get();
+                if(batch.data()==null)batch.hashes().forEach(h->failed.put(h,batch.error()));
+                else for(String hash:batch.hashes()){
+                    var value=row(batch.data(),hash);
+                    if(value!=null)(batch.latest()?updates:current).add(hash,value);
+                }
             }
         }finally{pool.shutdownNow();}
         var known=new LinkedHashMap<String,Local>();var duplicates=new HashSet<String>();
+        var source=new Metadata(index,kind);
         for(var entry:local){
             var old=row(current,entry.hash());
+            if(failed.containsKey(entry.hash())){
+                skipped.add(entry.name()+" · "+failed.get(entry.hash()));continue;
+            }
             if(!containsFile(old,entry.hash())||optional(old,"project_id")==null){
                 skipped.add(entry.name()+" · Modrinth 未识别");continue;
             }
             var key=s(old,"project_id");
             if(known.putIfAbsent(key,entry)!=null)duplicates.add(key);
+            var next=row(updates,entry.hash());
+            if(next!=null&&key.equals(optional(next,"project_id"))&&"release".equals(optional(next,"version_type"))
+                &&fits(next,kind))source.releases.put(key,next);
         }
-        for(var slot:known.entrySet()){
-            String key=slot.getKey();Local entry=slot.getValue();
-            var old=row(current,entry.hash());var next=row(updates,entry.hash());
-            if(duplicates.contains(key)){skipped.add(entry.name()+" · 同一项目有多个文件，请先整理");continue;}
-            if(next==null){skipped.add(entry.name()+" · 没有适配此实例的正式版");continue;}
-            try{
-                if(!s(next,"project_id").equals(key)||!fits(next,kind))throw new IOException("项目或加载器不匹配");
-                if(!newer(old,next,kind)||containsFile(next,entry.hash()))continue;
-                status.accept("检查新版前置   ·   "+entry.name());
-                var planned=new LinkedHashMap<String,Download>();
-                String fallback=resolveSelection(next,kind,planned,index);
-                Download main=planned.get(key);
-                if(main==null)throw new IOException("更新项目不匹配");
-                if(!fallback.isEmpty()){
-                    next=history(key,kind,index,false).stream().filter(r->r.id().equals(main.version()))
-                        .findFirst().orElseThrow().data();
-                    if(!newer(old,next,kind)||main.hash().equals(entry.hash())){
-                        skipped.add(entry.name()+" · 新版本的前置不兼容，保留当前版本");continue;
-                    }
+        var details=new ArrayList<String>();
+        var plans=Executors.newFixedThreadPool(4);
+        try{
+            var projects=new LinkedHashSet<String>();var versions=new LinkedHashSet<String>();
+            for(var row:source.releases.entrySet()){
+                var candidate=row.getValue();
+                var old=current.getAsJsonObject(known.get(row.getKey()).hash());
+                if(!newer(old,candidate,kind)||!candidate.has("dependencies"))continue;
+                for(var element:candidate.getAsJsonArray("dependencies")){
+                    var dep=element.getAsJsonObject();
+                    if(!"required".equals(optional(dep,"dependency_type")))continue;
+                    try{
+                        if(optional(dep,"project_id")!=null)projects.add(id(s(dep,"project_id")));
+                        if(optional(dep,"version_id")!=null)versions.add(id(s(dep,"version_id")));
+                    }catch(IOException invalid){/* Report this item in inspect. */}
                 }
-                var files=new ArrayList<Change>();
-                for(var e:planned.entrySet()){
-                    var d=e.getValue();
-                    if(duplicates.contains(e.getKey()))throw new IOException("前置有多个副本，请先整理");
-                    var installed=known.get(e.getKey());
-                    if(installed!=null&&d.kind()!=kind)throw new IOException("前置类别不匹配");
-                    if(installed!=null&&!e.getKey().equals(key)&&!installed.hash().equals(d.hash())){
-                        var dep=row(updates,installed.hash());
-                        if(dep==null||!d.version().equals(s(dep,"id")))dep=index.load("version/"+d.version()).getAsJsonObject();
-                        if(!newer(row(current,installed.hash()),dep,d.kind())||!containsFile(dep,d.hash()))
-                            throw new IOException("前置需要另一版本，不自动降级 · "+installed.name());
-                    }
-                    files.add(new Change(e.getKey(),installed,d,installed!=null?installed.enabled():entry.enabled()));
-                }
-                offers.add(new Offer(s(old,"version_number"),s(next,"version_number"),List.copyOf(files)));
-            }catch(InterruptedException e){throw e;}
-            catch(Exception ex){
-                while(ex instanceof ExecutionException&&ex.getCause() instanceof Exception inner)ex=inner;
-                skipped.add(entry.name()+" · "+Objects.toString(ex.getMessage(),"未能检查此版本"));
             }
+            source.prefetch(plans,projects,versions);
+            var queued=new ArrayList<Future<Result>>();
+            for(var entry:local){
+                var old=row(current,entry.hash());
+                if(failed.containsKey(entry.hash())||!containsFile(old,entry.hash())||optional(old,"project_id")==null)continue;
+                String key=s(old,"project_id");
+                if(duplicates.contains(key)){skipped.add(entry.name()+" · 同一项目有多个文件，请先整理");continue;}
+                queued.add(plans.submit(()->inspect(entry,key,kind,current,updates,known,duplicates,source)));
+            }
+            int count=0;
+            for(var task:queued){
+                var result=task.get();
+                if(result.offer()!=null)offers.add(result.offer());
+                (result.skipped()?skipped:details).add(result.message());
+                count++;
+                if(count%10==0||count==queued.size())status.accept("核对版本与前置   "+count+" / "+queued.size());
+            }
+        }finally{plans.shutdownNow();}
+        return new Scan(instance,where,kind,local.size(),List.copyOf(offers),List.copyOf(skipped),List.copyOf(details));
+    }
+    private static Result inspect(Local entry,String key,int kind,JsonObject current,JsonObject updates,
+                                  Map<String,Local> known,Set<String> duplicates,Source source)throws Exception{
+        var old=row(current,entry.hash());var next=row(updates,entry.hash());
+        String label=entry.name()+(entry.enabled()?"":"（已停用）")+" · ";
+        try{
+            if(next==null||!"release".equals(optional(next,"version_type"))||!fits(next,kind)){
+                next=history(key,kind,source,false).stream().map(ReleaseFile::data)
+                    .filter(v->"release".equals(optional(v,"version_type"))).findFirst().orElse(null);
+            }
+            if(next==null)return new Result(null,label+"没有适配此实例的正式版",true);
+            if(!s(next,"project_id").equals(key)||!fits(next,kind))throw new IOException("项目或加载器不匹配");
+            if(!newer(old,next,kind)||containsFile(next,entry.hash()))
+                return new Result(null,label+s(old,"version_number")+" · 无新版本",false);
+            var planned=new LinkedHashMap<String,Download>();
+            String fallback=resolveSelection(next,kind,planned,source);
+            Download main=planned.get(key);
+            if(main==null)throw new IOException("更新项目不匹配");
+            if(!fallback.isEmpty()){
+                next=history(key,kind,source,false).stream().filter(r->r.id().equals(main.version()))
+                    .findFirst().orElseThrow().data();
+                if(!newer(old,next,kind)||main.hash().equals(entry.hash()))
+                    return new Result(null,label+"新版本的前置不兼容，保留当前版本",true);
+            }
+            var files=new ArrayList<Change>();
+            for(var e:planned.entrySet()){
+                var d=e.getValue();
+                if(duplicates.contains(e.getKey()))throw new IOException("前置有多个副本，请先整理");
+                var installed=known.get(e.getKey());
+                if(installed!=null&&d.kind()!=kind)throw new IOException("前置类别不匹配");
+                if(installed!=null&&!e.getKey().equals(key)&&!installed.hash().equals(d.hash())){
+                    var dep=row(updates,installed.hash());
+                    if(dep==null||!d.version().equals(s(dep,"id")))dep=source.load("version/"+d.version()).getAsJsonObject();
+                    if(!newer(row(current,installed.hash()),dep,d.kind())||!containsFile(dep,d.hash()))
+                        throw new IOException("前置需要另一版本，不自动降级 · "+installed.name());
+                }
+                files.add(new Change(e.getKey(),installed,d,installed!=null?installed.enabled():entry.enabled()));
+            }
+            var offer=new Offer(s(old,"version_number"),s(next,"version_number"),List.copyOf(files));
+            return new Result(offer,label+offer.current()+" → "+offer.next(),false);
+        }catch(InterruptedException e){throw e;}
+        catch(Exception ex){
+            while(ex instanceof ExecutionException&&ex.getCause() instanceof Exception inner)ex=inner;
+            return new Result(null,label+Objects.toString(ex.getMessage(),"未能检查此版本"),true);
         }
-        return new Scan(instance,where,kind,local.size(),List.copyOf(offers),List.copyOf(skipped));
     }
 
     // Existing files keep their enabled state. A shared new dependency is enabled if
@@ -213,10 +344,10 @@ final class ResourceUpdates extends Catalog {
     }
     private static Map<Change,Path> prepare(List<Change> changes,Consumer<String> status)throws Exception{
         var files=new HashMap<Change,Path>();
-        var pool=Executors.newFixedThreadPool(Math.min(16,changes.size()));
+        var pool=Executors.newFixedThreadPool(Math.min(24,changes.size()));
         try{
             var queue=new ExecutorCompletionService<Map.Entry<Change,Path>>(pool);
-            for(var change:changes)queue.submit(()->Map.entry(change,fetch(change)));
+            for(var change:changes.stream().sorted(Comparator.comparingLong((Change c)->c.file().size()).reversed()).toList())queue.submit(()->Map.entry(change,fetch(change)));
             for(int i=1;i<=changes.size();i++){
                 var pair=queue.take().get();files.put(pair.getKey(),pair.getValue());
                 status.accept("已校验 "+i+" / "+changes.size()+"    ·    "+pair.getKey().file().name());

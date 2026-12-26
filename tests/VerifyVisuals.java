@@ -20,7 +20,7 @@ class VerifyVisuals {
         for(int y=0;y<200;y++)for(int x=0;x<340;x++)check(full.getRGB(x,y)==java.awt.Color.ORANGE.getRGB());
         panel.picture=null;
         check(paint(panel).getRGB(180,90)==original);
-        check(Intro.DROP-Intro.LAND>=.65&&Intro.CONTACT<Intro.BREAK&&Intro.CLEAR<Intro.REVEAL);
+        check(Intro.DROP-Intro.LAND>=.65&&Intro.CONTACT<Intro.BREAK&&Intro.BREAK<Intro.REVEAL&&Intro.REVEAL<Intro.CLEAR);
         var settled=frame(Intro.DROP-.1);
         var landed=frame(Intro.CONTACT);
         check(warmPixels(settled)<10&&warmPixels(landed)>900);
@@ -32,12 +32,32 @@ class VerifyVisuals {
         check(settled.getRGB(450,367)!=landed.getRGB(450,367));
         var flash=frame(Intro.BREAK+.17);
         check(warmPixels(flash)>5000);
-        var empty=frame(Intro.CLEAR);
-        check(changed(frame(Intro.BREAK+.65),empty)>9000);
-        check(changed(frame(Intro.REVEAL-.01),empty)==0);
-        for(double t=Intro.BREAK;t<Intro.REVEAL;t+=.045)check(bluePixels(frame(t))==0);
-        check(bluePixels(frame(Intro.END-.1))>10000);
-        System.out.println("PASS wallpaper, delayed foreground landing, flash, smoke clearance and title reveal");
+        var finalTitle=frame(Intro.END-.1);
+        check(changed(frame(Intro.CLEAR),finalTitle)==0);
+        check(bluePixels(frame(Intro.REVEAL))==0);
+        var partial=frame(Intro.BREAK+.64);
+        check(bluePixels(partial)>1000&&bluePixels(partial)<bluePixels(finalTitle));
+        // Every exposed blue pixel must be identical to the final frame: no fade or zoom.
+        for(int x=0;x<960;x++)for(int y=0;y<600;y++){
+            int rgb=partial.getRGB(x,y);
+            if((rgb&255)-(rgb>>16&255)>100)check(rgb==finalTitle.getRGB(x,y));
+        }
+        try(var wav=javax.sound.sampled.AudioSystem.getAudioInputStream(Intro.class.getResource("/intro.wav"))){
+            var pcm=wav.readAllBytes();
+            check(wav.getFormat().getFrameSize()==2&&wav.getFormat().getFrameRate()==24000);
+            check(pcm.length==Math.round(48000*Intro.END));
+            for(double cue:new double[]{Intro.LAND,Intro.CONTACT,Intro.BREAK}){
+                int pos=(int)Math.round(24000*cue);
+                check(peak(pcm,pos,pos+2400)>2000);
+            }
+            check(peak(pcm,0,13500)<100&&peak(pcm,37000,46500)<100);
+        }catch(Exception e){throw new AssertionError(e);}
+        System.out.println("PASS wallpaper, landing, partial smoke reveal without fade, audio timing");
+    }
+    static int peak(byte[] pcm,int start,int end){
+        int max=0;
+        for(int i=start;i<end;i++)max=Math.max(max,Math.abs((pcm[i*2]&255)|(pcm[i*2+1]<<8)));
+        return max;
     }
     static BufferedImage frame(double t){
         var result=new BufferedImage(960,600,BufferedImage.TYPE_INT_RGB);

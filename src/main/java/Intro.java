@@ -6,18 +6,24 @@ import java.awt.geom.*;
 import java.awt.image.BufferedImage;
 
 import javax.swing.*;
+import javax.sound.sampled.*;
+import java.io.BufferedInputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 // A fixed timeline makes the landing and explosion independent of the display refresh rate.
 final class Intro extends JPanel implements KeyEventDispatcher {
     static final double END=4.90;
-    static final double LAND=.62,DROP=1.32,CONTACT=1.99,BREAK=2.59,CLEAR=3.93,REVEAL=4.02;
+    static final double LAND=.62,DROP=1.32,CONTACT=1.99,BREAK=2.59,REVEAL=2.85,CLEAR=3.93;
     private final Timer timer=new Timer(16,e->tick());
     private final JFrame frame;
     private final Runnable done;
+    private final boolean sound;
+    private final CountDownLatch stopped=new CountDownLatch(1);
     private long start;
     private boolean finished;
-    Intro(JFrame frame,Runnable done){
-        this.frame=frame;this.done=done;
+    Intro(JFrame frame,boolean sound,Runnable done){
+        this.frame=frame;this.sound=sound;this.done=done;
         setOpaque(true);
         setFocusable(true);
         addMouseListener(new MouseAdapter(){public void mousePressed(MouseEvent e){finish();}});
@@ -37,13 +43,38 @@ final class Intro extends JPanel implements KeyEventDispatcher {
     private void tick(){if(seconds()>=END)finish();else repaint();}
     private void finish(){
         if(finished)return;
-        finished=true;timer.stop();
+        finished=true;timer.stop();stopped.countDown();
         KeyboardFocusManager.getCurrentKeyboardFocusManager().removeKeyEventDispatcher(this);
         setVisible(false);
         SwingUtilities.invokeLater(done);
     }
+    // Open the mixer off the Swing thread. Seek past device startup latency and
+    // keep a single clock for the landing, fuse and explosion, even on slow Macs.
+    private void playTrack(){
+        try(var raw=Intro.class.getResourceAsStream("/intro.wav")){
+            if(raw==null)return;
+            try(var input=AudioSystem.getAudioInputStream(new BufferedInputStream(raw));
+                var clip=AudioSystem.getClip()){
+                clip.open(input);
+                long elapsed=(System.nanoTime()-start)/1000;
+                if(stopped.getCount()==0||elapsed>=clip.getMicrosecondLength())return;
+                clip.setMicrosecondPosition(elapsed);
+                clip.start();
+                stopped.await(clip.getMicrosecondLength()-elapsed,TimeUnit.MICROSECONDS);
+                clip.stop();
+                clip.flush();
+            }
+        }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
+        catch(Exception unavailable){/* Audio devices are optional. Keep playing the animation. */}
+    }
     protected void paintComponent(Graphics g){
-        if(start==0)start=System.nanoTime();
+        if(start==0){
+            start=System.nanoTime();
+            if(sound&&!finished){
+                var player=new Thread(this::playTrack,"MCLG intro audio");
+                player.setDaemon(true);player.start();
+            }
+        }
         draw((Graphics2D)g,getWidth(),getHeight(),seconds());
     }
     private static double unit(double t){return Math.max(0,Math.min(1,t));}
@@ -214,6 +245,18 @@ final class Intro extends JPanel implements KeyEventDispatcher {
             double curl=a+u*3;
             cloud(smoke,x+.37*r*Math.cos(curl),y+.28*r*Math.sin(curl),r*.85,-1.8*ease((u-.18)/.44),a-u*2);
         }
+        // Dense foreground smoke hides the title's first frame. The pockets open
+        // at different times to reveal the stationary letters underneath.
+        if(t<1.09){
+            for(int i=-4;i<=4;i++)for(int row=0;row<2;row++){
+                double phase=i*3.7+row*1.9;
+                double u=ease((t-.30-.085*Math.cos(phase))/.70);
+                double x=cx+i*(8+3*u)+2*u*Math.sin(phase+t*6);
+                double y=cy+1-11*row-u*(13+9*row+6*Math.sin(phase));
+                double r=15*ease((t-.08)/.17)*(1-u);
+                cloud(smoke,x,y,r,1.35,phase+t*4);
+            }
+        }
         // A white-hot core and short jets extinguish from the tips inwards.
         double heat=1-ease((t-.11)/.45);
         cloud(fire,cx,cy-3,19*(.35+.65*ease(t/.13))*heat,4,t*8);
@@ -339,13 +382,11 @@ final class Intro extends JPanel implements KeyEventDispatcher {
                 letter(g,i,first[i]+direction*blast*blast*1100,age*(380-600*age),1,direction*age*2);
             }
             g.setComposite(AlphaComposite.SrcOver);
-            if(t<CLEAR)explosion(g,blast);
             if(t>=REVEAL){
-                double f=ease((t-REVEAL)/.27),s=1.36*(.9+.1*f);
-                g.setComposite(AlphaComposite.SrcOver.derive((float)f));
-                for(int i:mark)shadow(g,last[i],0,letters[i].width*s);
-                for(int i:mark)letter(g,i,last[i]*(.9+.1*f),0,s,0);
+                for(int i:mark)shadow(g,last[i],0,letters[i].width*1.36);
+                for(int i:mark)letter(g,i,last[i],0,1.36,0);
             }
+            if(t<CLEAR)explosion(g,blast);
         }
         g.dispose();
         g=(Graphics2D)graphics.create();

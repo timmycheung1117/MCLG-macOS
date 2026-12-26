@@ -110,7 +110,11 @@ class Catalog extends Engine {
         for(var f:v.getAsJsonArray("files"))if(s(f.getAsJsonObject(),"filename").endsWith(k==0?".jar":".zip"))return true;
         return false;
     }
-    interface Source {JsonElement load(String endpoint)throws Exception;}
+    interface Source {
+        JsonElement load(String endpoint)throws Exception;
+        default JsonObject latest(String project,int kind){return null;}
+        default JsonObject metadata(String type,String id){return null;}
+    }
     static List<ReleaseFile> history(String id,int k)throws Exception{
         return history(id,k,Catalog::api,true);
     }
@@ -167,7 +171,7 @@ class Catalog extends Engine {
     static String optional(JsonObject d,String key){return d.has(key)&&!d.get(key).isJsonNull()?s(d,key):null;}
     static final String IRIS="YL57xq9U";
     static final String[] labels={"模组","光影","资源包"};
-    private static String id(String text)throws IOException{
+    static String id(String text)throws IOException{
         if(text==null||!text.matches("[A-Za-z0-9_-]{1,80}"))throw new IOException("前置项目或版本标识无效");
         return text;
     }
@@ -189,11 +193,18 @@ class Catalog extends Engine {
         return result;
     }
     private static JsonObject compatible(String project,int kind,Source source)throws Exception{
+        var resolved=source.latest(project,kind);
+        if(resolved!=null)return resolved;
         var list=history(project,kind,source,false);
         return list.stream().filter(r->"release".equals(s(r.data(),"version_type"))).findFirst().orElse(list.get(0)).data();
     }
-    private static Map<String,JsonObject> lookup(Source source,String type,Set<String> ids)throws Exception{
+    static Map<String,JsonObject> lookup(Source source,String type,Set<String> keys)throws Exception{
+        var ids=new LinkedHashSet<>(keys);
         var items=new HashMap<String,JsonObject>();
+        for(String key:keys){
+            var cached=source.metadata(type,key);
+            if(cached!=null){items.put(key,cached);ids.remove(key);}
+        }
         if(ids.isEmpty())return items;
         if(ids.size()==1){
             var v=source.load(type+"/"+ids.iterator().next()).getAsJsonObject();
