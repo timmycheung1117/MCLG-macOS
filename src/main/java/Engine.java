@@ -21,7 +21,8 @@ class Engine {
     static volatile String mc="26.1";
     static volatile Versions.Profile active;
     static final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
-    static final String USER_AGENT="MCLG/"+Updates.VERSION+" (macOS Minecraft launcher)";
+    static final String LAUNCHER_VERSION=Updates.VERSION;
+    static final String USER_AGENT="MCLG/"+LAUNCHER_VERSION+" (macOS Minecraft launcher)";
     static HttpResponse<InputStream> get(String url) throws Exception {
         var req=HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(3))
             .header("User-Agent",USER_AGENT).build();
@@ -318,7 +319,7 @@ class Engine {
         for(var x:f.getAsJsonObject("arguments").getAsJsonArray("jvm"))args.add(external?Loaders.arg(x.getAsString(),profile,cp.toString()):x.getAsString().replace("= ","=").strip());
         if(profile.major()>=25)args.addAll(List.of("--sun-misc-unsafe-memory-access=allow","--enable-native-access=ALL-UNNAMED"));
         args.addAll(List.of("-XstartOnFirstThread",
-            "-Dminecraft.launcher.brand=MCLG","-Dminecraft.launcher.version="+Updates.VERSION,"-cp",cp.toString(),s(f,"mainClass")));
+            "-Dminecraft.launcher.brand=MCLG","-Dminecraft.launcher.version="+LAUNCHER_VERSION,"-cp",cp.toString(),s(f,"mainClass")));
         if(external)for(var x:f.getAsJsonObject("arguments").getAsJsonArray("game"))args.add(Loaders.arg(x.getAsString(),profile,cp.toString()));
         return args;
     }

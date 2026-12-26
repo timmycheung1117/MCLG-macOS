@@ -9,8 +9,8 @@ import javax.swing.*;
 
 // A fixed timeline makes the landing and explosion independent of the display refresh rate.
 final class Intro extends JPanel implements KeyEventDispatcher {
-    static final double END=2.70;
-    static final double LAND=.46,DROP=.58,CONTACT=1.02,BREAK=1.38;
+    static final double END=4.90;
+    static final double LAND=.62,DROP=1.32,CONTACT=1.99,BREAK=2.59,CLEAR=3.93,REVEAL=4.02;
     private final Timer timer=new Timer(16,e->tick());
     private final JFrame frame;
     private final Runnable done;
@@ -118,9 +118,11 @@ final class Intro extends JPanel implements KeyEventDispatcher {
     private static void charge(Graphics2D base,double t,double altitude){
         var g=(Graphics2D)base.create();
         double f=unit((t-DROP)/(CONTACT-DROP)),pulse=ease((t-BREAK+.13)/.13);
-        g.translate(0,-105-altitude);
+        g.translate(0,22);
+        shadow(g,0,altitude,106);
+        g.translate(0,-altitude);
         g.rotate(-.28*(1-f));
-        g.scale(4+.53*pulse,4+.53*pulse);
+        g.scale(5+.6*pulse,5+.6*pulse);
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_OFF);
         g.translate(-12,-19);
         var side=(Graphics2D)g.create();
@@ -143,6 +145,14 @@ final class Intro extends JPanel implements KeyEventDispatcher {
         rect(g,0xfff4d7,0,6,19,7);
         String[] type={"11111010001011111","00100011001000100","00100010101000100","00100010011000100","00100010001000100"};
         for(int y=0;y<5;y++)for(int x=0;x<17;x++)if(type[y].charAt(x)=='1')rect(g,0x211d26,x+1,y+7,1,1);
+        for(int y:new int[]{0,16}){
+            rect(g,0x563531,0,y,19,3);
+            rect(g,0x887676,0,y,19,1);
+            for(int x:new int[]{1,16}){
+                rect(g,0xb4aa9e,x,y,2,2);
+                rect(g,0xede5d5,x,y,1,1);
+            }
+        }
         rect(g,0x493539,10,-3,5,2);rect(g,0x2d3039,12,-6,1,4);
         rect(g,0x2d3039,13,-7,3,2);
         int spark=15+(int)(t*20)%2;
@@ -152,54 +162,148 @@ final class Intro extends JPanel implements KeyEventDispatcher {
             rect(g,0xffae32,16+(int)(4*Math.cos(a)),-8+(int)(4*Math.sin(a)),1,1);
         }
         if(t>=CONTACT){
-            g.setColor(new Color(255,255,240,(int)(pulse*200+44*(.5+.5*Math.cos(37*t)))));
+            g.setColor(new Color(255,255,240,(int)(pulse*156+90*(.5-.5*Math.cos(30*(t-CONTACT))))));
             g.fillPolygon(new int[]{0,6,25,25,19,0},new int[]{0,-3,-3,16,19,19},6);
         }
         g.dispose();
     }
-    // Stepped silhouettes, shaded undersides and bright rims. Cache the sprites once.
-    private static BufferedImage puff(int shade){
-        var img=new BufferedImage(24,24,BufferedImage.TYPE_INT_ARGB);
-        for(int y=0;y<24;y++)for(int x=0;x<24;x++){
-            double r=Math.hypot(x-11.5,y-11.5);
-            if(r>11.6)continue;
-            int value=Math.min(255,shade+(r>10.4?15:y<6?26:y>16?-28:0));
-            img.setRGB(x,y,new Color(value,value,Math.min(255,value+5)).getRGB());
-        }
-        return img;
+    // Each frame accumulates moving fire and smoke on the same square grid. No sprites.
+    private static final int CELL=7, COLS=144, ROWS=60, FLOOR=9;
+    private static final Color[] HEAT=palette(0xbd3820,0xf45517,0xff9120,0xffc637,0xffec81,0xfffae0,0xfffef6);
+    private static final Color[] ASH=palette(0x404350,0x5e626e,0x808590,0xa0a5ae,0xc2c6cc,0xe2e4e6,0xfefefe);
+    private static Color[] palette(int... rgb){
+        var colors=new Color[rgb.length];
+        for(int i=0;i<rgb.length;i++)colors[i]=new Color(rgb[i]);
+        return colors;
     }
-    private static final BufferedImage[] smoke={puff(110),puff(157),puff(202),puff(243)};
+    // A turbulent edge is tied to the moving particle, so it doesn't flicker between frames.
+    private static void cloud(float[] field,double x,double y,double radius,double strength,double phase){
+        if(radius<.55)return;
+        int left=Math.max(1,(int)(x-radius)),right=Math.min(COLS-2,(int)(x+radius));
+        int top=Math.max(1,(int)(y-radius)),bottom=Math.min(ROWS-2,(int)(y+radius));
+        for(int j=top;j<=bottom;j++){
+            double dy=(j-y)/radius;
+            double shear=.16*Math.sin(phase+5*dy);
+            for(int i=left;i<=right;i++){
+                double dx=(i-x)/radius+shear*(.45+.55*Math.sin(phase));
+                double amount=1-dy*dy-dx*dx+.1*Math.sin(dx*9+phase)*Math.cos(dy*8-phase);
+                if(amount>0)field[j*COLS+i]+=strength*amount*amount;
+            }
+        }
+    }
     private static void explosion(Graphics2D base,double t){
-        if(t<0||t>1)return;
+        if(t<0||t>=CLEAR-BREAK)return;
         var g=(Graphics2D)base.create();
-        g.setRenderingHint(RenderingHints.KEY_INTERPOLATION,RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING,RenderingHints.VALUE_ANTIALIAS_OFF);
         var rng=new Random(581);
-        // Debris follows ballistic arcs from the impact and stops at the floor.
-        for(int i=0;i<90;i++){
-            double vx=rng.nextGaussian()*650,vy=-rng.nextDouble()*720;
-            int x=(int)(vx*t),y=(int)(-98+vy*t+970*t*t);
-            int d=(int)((6+rng.nextInt(13))*(1-ease((t-.22)/.44)));
-            if(y<0)rect(g,i%3==0?0xe74922:i%3==1?0x30394b:0xffaf41,x,y,d,d);
+        var smoke=new float[COLS*ROWS];
+        var fire=new float[COLS*ROWS];
+        // Time is relative to ignition. The front rolls outwards and then rises.
+        double cx=COLS/2.,cy=ROWS-FLOOR-5;
+        for(int i=0;i<56;i++){
+            double a=i*2.4,delay=.16*rng.nextDouble(),age=t-delay;
+            double speed=9+rng.nextDouble()*40,life=.67+rng.nextDouble()*.5;
+            double size=6+rng.nextDouble()*10,rise=5+12*rng.nextDouble();
+            if(age<0||age>=life)continue;
+            double u=age/life,spread=1-Math.exp(-6*age);
+            double x=cx+Math.cos(a)*speed*spread+6*Math.sin(4*age+a)*age;
+            double y=cy-Math.abs(Math.sin(a))*speed*.46*spread-rise*age+4*Math.cos(a*3);
+            double r=size*(.32+.68*ease(age/.24))*(1-ease((u-.53)/.47));
+            cloud(smoke,x,y,r,1,a+u*3);
+            // Cut a moving pocket through the plume as it curls back on itself.
+            double curl=a+u*3;
+            cloud(smoke,x+.37*r*Math.cos(curl),y+.28*r*Math.sin(curl),r*.85,-1.8*ease((u-.18)/.44),a-u*2);
         }
-        for(int i=0;i<42;i++){
-            double angle=i*2.4,radius=110+rng.nextDouble()*225;
-            double age=t-rng.nextDouble()*.09,life=.48+rng.nextDouble()*.38;
-            int size=112+rng.nextInt(121);
-            if(age<0||age>life)continue;
-            double travel=1-Math.exp(-8*age),fade=ease((age/life-.38)/.62);
-            int d=(int)(size*(.36+.64*ease(age/.14))*(1-.68*fade));
-            int x=(int)(Math.cos(angle)*radius*travel),y=(int)(-90+Math.sin(angle)*radius*.46*travel-96*age);
-            g.setComposite(AlphaComposite.SrcOver.derive((float)(1-fade)));
-            g.drawImage(smoke[i/11],x-d/2,Math.min(-d/2+8,y-d/2),d,d,null);
+        // A white-hot core and short jets extinguish from the tips inwards.
+        double heat=1-ease((t-.11)/.45);
+        cloud(fire,cx,cy-3,19*(.35+.65*ease(t/.13))*heat,4,t*8);
+        for(int i=0;i<30;i++){
+            double a=i*2.4,reach=10+29*rng.nextDouble(),life=.27+.32*rng.nextDouble();
+            double size=3+6*rng.nextDouble(),u=t/life;
+            if(u>=1)continue;
+            double travel=reach*(1-Math.exp(-10*t));
+            for(int k=1;k<=4;k++){
+                double step=k*.25;
+                double x=cx+Math.cos(a)*travel*step;
+                double y=cy-Math.abs(Math.sin(a))*travel*.64*step-24*t*t+Math.sin(a*4)*4;
+                cloud(fire,x,y,size*(1-.6*ease(u)),(1.4-step)*2*(1-u),a+t*12);
+            }
         }
-        if(t<.24){
-            int d=(int)(140+330*ease(t/.23));
-            g.setComposite(AlphaComposite.SrcOver.derive((float)(1-ease(t/.24))));
-            g.drawImage(smoke[3],-d/2,-105-d/2,d,d,null);
-            rect(g,0xffeca7,-d/4,-105-d/4,d/2,d/2);
-            rect(g,0xfffce5,-d/3,-125,2*d/3,40);
+        // The flash hits the floor before the smoke rolls over it.
+        if(heat>0){
+            for(int i=0;i<8;i++){
+                double width=(47-i*5)*(1-Math.exp(-26*t));
+                g.setColor(new Color(255,180+i*10,65+i*20,(int)((16+5*i)*heat)));
+                for(int row=0;row<15-i;row++){
+                    double v=(row-3.)/(12-i);
+                    int w=(int)(width*Math.sqrt(1-v*v));
+                    g.fillRect(-w*CELL,row*CELL,2*w*CELL,CELL);
+                }
+            }
+        }
+        // Quantized lighting: bright, broken rims above shadowed folds. Draw runs
+        // instead of individual cells to reduce the number of calls on the UI thread.
+        g.translate(-cx*CELL,-(ROWS-FLOOR)*CELL);
+        for(int y=1;y<ROWS-1;y++){
+            Color previous=null;
+            int start=0;
+            for(int x=1;x<COLS;x++){
+                int p=y*COLS+x;
+                Color color=null;
+                if(fire[p]>.09){
+                    color=HEAT[Math.min(6,(int)(fire[p]*3.6))];
+                }else if(smoke[p]>.12){
+                    double slope=smoke[p+COLS]-smoke[p-COLS]+.45*(smoke[p+1]-smoke[p-1]);
+                    double light=.47+.29*slope+.27*unit(t)+.12*Math.cos(x*.35+Math.sin(y*.4)*2+t*3);
+                    if(smoke[p]<.35&&slope>0)light=1;
+                    color=ASH[(int)(unit(light)*6+.5)];
+                }
+                if(previous!=color){
+                    if(previous!=null){
+                        g.setColor(previous);g.fillRect(start*CELL,y*CELL,(x-start)*CELL,CELL);
+                    }
+                    previous=color;start=x;
+                }
+            }
+        }
+        // Short, hollow arcs from separate pressure fronts sweep through the smoke.
+        for(int i=0;i<9;i++){
+            double age=t-.05-(i%3)*.072;
+            if(age<=0||age>=.44)continue;
+            double u=age/.44,angle=i*2.4;
+            double x=cx+Math.cos(angle)*(12+i*4)*(1-Math.exp(-9*age));
+            double y=cy-3-Math.abs(Math.sin(angle))*17*u-12*age;
+            double r=(4+i%4*2)*Math.sin(Math.PI*u*.87)+3;
+            double dx=Math.cos(angle)*(1-u)*.6,dy=-.48*(1-u);
+            for(int j=(int)(y-r);j<=y+r;j++)for(int k=(int)(x-r);k<=x+r;k++){
+                double a=(k-x)/r,b=(j-y)/r;
+                if(a*a+b*b>1||(a+dx)*(a+dx)+(b+dy)*(b+dy)<.78+.42*u)continue;
+                g.setColor(b<.2?ASH[6]:ASH[5]);g.fillRect(k*CELL,j*CELL,CELL,CELL);
+            }
+        }
+        // Glowing cinders leave short trails, cool in flight and bounce on the ground.
+        for(int i=0;i<128;i++){
+            double angle=rng.nextDouble()*Math.PI,speed=20+104*rng.nextDouble();
+            double vx=Math.cos(angle)*speed,vy=-Math.sin(angle)*speed*.86;
+            double age=t-.13*rng.nextDouble(),life=.28+.62*rng.nextDouble();
+            if(age<=0||age>life)continue;
+            double contact=(-vy+Math.sqrt(vy*vy+4*92*5))/(2*92);
+            for(int k=2;k>=0;k--){
+                double a=age-k*.014;
+                if(a<=0||k!=0&&age>life*.62)continue;
+                double y=a<contact?cy+vy*a+92*a*a:cy+5+Math.min(0,(a-contact)*(92*(a-contact)-.32*(vy+184*contact)));
+                int x=(int)Math.round(cx+vx*a);
+                int d=i%6==0&&age<life*.6?2:1;
+                g.setColor(i%4==0?ASH[k]:HEAT[(int)(5*unit(1-age/life-k*.23))]);
+                g.fillRect(x*CELL,(int)Math.round(y)*CELL,d*CELL,d*CELL);
+            }
         }
         g.dispose();
+    }
+    private static double bounce(double elapsed,double duration,double height){
+        if(elapsed<0||elapsed>duration)return 0;
+        double f=elapsed/duration;
+        return height*4*f*(1-f);
     }
     static void draw(Graphics2D graphics,int w,int h,double t){
         var g=(Graphics2D)graphics.create();
@@ -216,22 +320,32 @@ final class Intro extends JPanel implements KeyEventDispatcher {
         for(int x=-1400;x<=1400;x+=84)g.drawLine(x,0,x*3,360);
         for(int y=12;y<h/scale;y+=12+y/2)g.drawLine(-w,y,w,y);
         double fall=t/LAND,impact=t-LAND,blast=t-BREAK;
-        double height=t<LAND?(h/(2*scale)+70)*(1-fall*fall):Math.abs(Math.sin(impact*19))*25*Math.exp(-impact*12);
+        double height=t<LAND?(h/(2*scale)+70)*(1-fall*fall):bounce(impact,.17,10)+bounce(impact-.17,.09,2);
         if(blast<0){
             for(int i=0;i<9;i++)shadow(g,first[i],height,letters[i].width);
             for(int i=8;i>=0;i--)letter(g,i,first[i],height,1,0);
             if(t>=DROP){
-                double f=unit((t-DROP)/(CONTACT-DROP)),bounce=t-CONTACT;
-                double altitude=bounce<0?(h/(2*scale)-40)*(1-f*f):Math.abs(Math.sin(bounce*23))*16*Math.exp(-bounce*12);
+                double f=unit((t-DROP)/(CONTACT-DROP)),sinceContact=t-CONTACT;
+                double altitude=sinceContact<0?(h/(2*scale)+110)*(1-f*f):bounce(sinceContact,.19,14)+bounce(sinceContact-.19,.10,3);
                 charge(g,t,altitude);
             }
         }else{
-            if(blast>.18){
-                double s=1.36*ease((blast-.18)/.32);
-                for(int i:mark)shadow(g,last[i],0,letters[i].width*s);
-                for(int i:mark)letter(g,i,last[i],0,s,0);
+            // The blast travels through the word, pushing the outer letters away last.
+            for(int i=0;i<9;i++){
+                double age=Math.max(0,blast-Math.abs(first[i])*.00034);
+                if(age>=.14)continue;
+                double direction=first[i]/320;
+                g.setComposite(AlphaComposite.SrcOver.derive((float)(1-ease(age/.14))));
+                letter(g,i,first[i]+direction*blast*blast*1100,age*(380-600*age),1,direction*age*2);
             }
-            explosion(g,blast);
+            g.setComposite(AlphaComposite.SrcOver);
+            if(t<CLEAR)explosion(g,blast);
+            if(t>=REVEAL){
+                double f=ease((t-REVEAL)/.27),s=1.36*(.9+.1*f);
+                g.setComposite(AlphaComposite.SrcOver.derive((float)f));
+                for(int i:mark)shadow(g,last[i],0,letters[i].width*s);
+                for(int i:mark)letter(g,i,last[i]*(.9+.1*f),0,s,0);
+            }
         }
         g.dispose();
         g=(Graphics2D)graphics.create();

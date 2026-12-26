@@ -20,19 +20,44 @@ class VerifyVisuals {
         for(int y=0;y<200;y++)for(int x=0;x<340;x++)check(full.getRGB(x,y)==java.awt.Color.ORANGE.getRGB());
         panel.picture=null;
         check(paint(panel).getRGB(180,90)==original);
-        check(Intro.LAND<Intro.DROP&&Intro.DROP<Intro.CONTACT&&Intro.CONTACT<Intro.BREAK&&Intro.BREAK<Intro.END);
-        var frame=new BufferedImage(960,600,BufferedImage.TYPE_INT_RGB);
-        g=frame.createGraphics();
-        for(double time:new double[]{0,Intro.LAND,Intro.DROP,Intro.CONTACT,Intro.BREAK,Intro.BREAK+.25,Intro.END}){
-            Intro.draw(g,960,600,time);
-            if(time==Intro.CONTACT){
-                var slat=new java.awt.Color(frame.getRGB(436,188));
-                check(slat.getRed()>200&&slat.getGreen()<165&&slat.getBlue()<145);
-                check(new java.awt.Color(frame.getRGB(434,206)).getGreen()>220);
-            }
+        check(Intro.DROP-Intro.LAND>=.65&&Intro.CONTACT<Intro.BREAK&&Intro.CLEAR<Intro.REVEAL);
+        var settled=frame(Intro.DROP-.1);
+        var landed=frame(Intro.CONTACT);
+        check(warmPixels(settled)<10&&warmPixels(landed)>900);
+        // The box covers part of the word, extends below its baseline, and leaves
+        // both outer letters intact.
+        check(settled.getRGB(130,315)==landed.getRGB(130,315));
+        check(settled.getRGB(815,315)==landed.getRGB(815,315));
+        check(settled.getRGB(450,325)!=landed.getRGB(450,325));
+        check(settled.getRGB(450,367)!=landed.getRGB(450,367));
+        var flash=frame(Intro.BREAK+.17);
+        check(warmPixels(flash)>5000);
+        var empty=frame(Intro.CLEAR);
+        check(changed(frame(Intro.BREAK+.65),empty)>9000);
+        check(changed(frame(Intro.REVEAL-.01),empty)==0);
+        for(double t=Intro.BREAK;t<Intro.REVEAL;t+=.045)check(bluePixels(frame(t))==0);
+        check(bluePixels(frame(Intro.END-.1))>10000);
+        System.out.println("PASS wallpaper, delayed foreground landing, flash, smoke clearance and title reveal");
+    }
+    static BufferedImage frame(double t){
+        var result=new BufferedImage(960,600,BufferedImage.TYPE_INT_RGB);
+        var g=result.createGraphics();Intro.draw(g,960,600,t);g.dispose();
+        return result;
+    }
+    static int changed(BufferedImage a,BufferedImage b){
+        int n=0;
+        for(int y=0;y<600;y++)for(int x=0;x<960;x++)if(a.getRGB(x,y)!=b.getRGB(x,y))n++;
+        return n;
+    }
+    static int warmPixels(BufferedImage image){return count(image,true);}
+    static int bluePixels(BufferedImage image){return count(image,false);}
+    static int count(BufferedImage image,boolean warm){
+        int n=0;
+        for(int y=0;y<600;y++)for(int x=0;x<960;x++){
+            int rgb=image.getRGB(x,y),red=rgb>>16&255,blue=rgb&255;
+            if((warm?red-blue:blue-red)>100)n++;
         }
-        g.dispose();
-        System.out.println("PASS custom wallpaper, transparency, reset and opening sequence");
+        return n;
     }
     public static void main(String[] args)throws Exception{SwingUtilities.invokeAndWait(VerifyVisuals::test);}
 }
