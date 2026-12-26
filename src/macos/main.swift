@@ -50,7 +50,14 @@ do {
             selected = newer
         }
     }
-    let java = try javaPath()
+    let java: String
+    if let installed = try? javaPath() {
+        java = installed
+    } else if checking {
+        java = try Runtime25.verify(Runtime25.root.appendingPathComponent(Runtime25.folder))
+    } else {
+        do { java = try Runtime25.prepare() } catch { throw LaunchError.java }
+    }
     if checking { print("Verified MCLG " + selected.version + " and Java 25"); exit(0) }
     let args = [java, "-Xdock:name=MCLG", "-Dmclg.macBundle=true", "-jar", selected.jar.path]
     var argv = args.map { strdup($0) } + [nil]
@@ -60,7 +67,7 @@ do {
     if checking { fputs("Application verification failed\n", stderr); exit(1) }
     let alert = NSAlert()
     alert.messageText = "无法打开 MCLG"
-    alert.informativeText = (error as? LaunchError) == .java ? "请先安装 JDK 25，然后重新打开 MCLG。" : "启动文件或签名验证失败，请重新安装 MCLG。"
+    alert.informativeText = (error as? LaunchError) == .java ? "Java 25 下载或校验失败。请检查网络后重试，或自行安装 JDK 25 后再打开 MCLG。" : "启动文件或签名验证失败，请重新安装 MCLG。"
     alert.runModal()
     exit(1)
 }

@@ -64,7 +64,7 @@ public class MCLG extends Style {
             String home=new String(p.getInputStream().readAllBytes()).strip();
             if(p.waitFor()==0&&!home.isEmpty())return home+"/bin/java";
         }catch(Exception ignored){}
-        return System.getProperty("java.home")+"/bin/java";
+        return currentJava();
     }
     String runtime=defaultJava();
     JLabel javaPath=label("",13,muted);
@@ -1378,7 +1378,9 @@ public class MCLG extends Style {
         String selected=prefs.getProperty("version","26.1");
         try{Versions.select(Versions.installed(selected)?selected:Versions.local().stream().findFirst().orElse("26.1"));}
         catch(Exception e){Versions.select("26.1");message("上次版本不可用，请在版本管理中检查");}
-        runtime=prefs.getProperty("java",runtime);name.setText(prefs.getProperty("name","Player"));
+        String savedJava=prefs.getProperty("java","");
+        if(!savedJava.isBlank()&&Files.isExecutable(Path.of(savedJava)))runtime=savedJava;
+        name.setText(prefs.getProperty("name","Player"));
         memory.setSelectedItem(Integer.valueOf(prefs.getProperty("ram","4")));client.setText(prefs.getProperty("client",""));mode.setSelectedIndex(Boolean.parseBoolean(prefs.getProperty("online"))?1:0);
         var logo=Landscape.logo();if(Taskbar.isTaskbarSupported()&&Taskbar.getTaskbar().isSupported(Taskbar.Feature.ICON_IMAGE))Taskbar.getTaskbar().setIconImage(logo);
         var nav=rail;nav.setBorder(new EmptyBorder(17,12,12,12));nav.setPreferredSize(new Dimension(194,0));

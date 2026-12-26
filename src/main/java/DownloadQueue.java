@@ -190,7 +190,7 @@ final class DownloadQueue {
         }
     }
     private Process start(Job job,String bin)throws Exception{
-        var command=new ArrayList<>(List.of(Path.of(System.getProperty("java.home"),"bin","java").toString(),
+        var command=new ArrayList<>(List.of(Engine.currentJava(),
             "-Djava.awt.headless=true","-Xms16m","-Xmx256m","-XX:+UseSerialGC","-XX:ActiveProcessorCount=3",
             "-Duser.home="+System.getProperty("user.home")));
         if(Boolean.getBoolean("mclg.macBundle"))command.add("-Dmclg.macBundle=true");

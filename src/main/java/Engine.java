@@ -22,6 +22,7 @@ class Engine {
     static volatile Versions.Profile active;
     static final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     static final String LAUNCHER_VERSION=Updates.VERSION;
+    static String currentJava(){return Path.of(System.getProperty("java.home"),"bin","java").toString();}
     static final String USER_AGENT="MCLG/"+LAUNCHER_VERSION+" (macOS Minecraft launcher)";
     static HttpResponse<InputStream> get(String url) throws Exception {
         var req=HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(3))

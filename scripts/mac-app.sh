@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=${1:?Provide a signed MCLG version}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-release="../releases/macOS/$version"
+release=${2:-"../releases/macOS/$version"}
 [[ "$(head -1 "$release/latest.txt")" == "$version" ]]
 mkdir -p build
 tmp=$(mktemp -d "/private/tmp/mac-app.XXXXXX")
@@ -30,10 +30,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleIconFile</key><string>MCLG.icns</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-swiftc -O -module-cache-path "$PWD/build/SwiftModules" src/macos/Launcher.swift -o "$app/Contents/MacOS/MCLG"
+for arch in arm64 x86_64; do
+    swiftc -target "$arch-apple-macosx14.0" -O -module-cache-path "$PWD/build/SwiftModules" \
+        src/macos/main.swift src/macos/Runtime.swift -o "$tmp/$arch"
+done
+lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$app/Contents/MacOS/MCLG"
 if [[ -n "${MCLG_DEVELOPER_ID:-}" ]]; then
     codesign --force --options runtime --timestamp --sign "$MCLG_DEVELOPER_ID" "$app"
 else
@@ -41,6 +46,8 @@ else
 fi
 codesign --verify --strict --deep "$app"
 "$app/Contents/MacOS/MCLG" --verify
-mkdir -p "build/mac-$version"
-ditto --norsrc --noextattr "$app" "build/mac-$version/MCLG.app"
-codesign --verify --strict --deep "build/mac-$version/MCLG.app"
+out=${3:-"build/mac-$version"}
+mkdir -p "$out"
+[[ ! -e "$out/MCLG.app" ]] || { echo "Application already exists in $out" >&2; exit 1; }
+ditto --norsrc --noextattr "$app" "$out/MCLG.app"
+codesign --verify --strict --deep "$out/MCLG.app"

@@ -30,3 +30,5 @@ node_modules/
 !vendor/look/asm.jar
 !vendor/mac/mclg/mac/MacWindow.class
 !vendor/appearance/mclg/**/*.class
+*.dmg
+*.app/

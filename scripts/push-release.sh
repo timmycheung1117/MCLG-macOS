@@ -30,7 +30,7 @@ from pathlib import PurePosixPath
 for name in sys.stdin.buffer.read().decode().split("\0"):
     if not name: continue
     p=PurePosixPath(name)
-    if set(p.parts)&{"archive",".private",".test",".cache","releases","mclg-public","mclg-ios-private-test","local-only","dist","build","saves","game","node_modules"} or p.suffix.lower() in {".key",".pem",".p12",".ipa",".jar",".zip",".jks"}:
+    if set(p.parts)&{"archive",".private",".test",".cache","releases","mclg-public","mclg-ios-private-test","local-only","dist","build","saves","game","node_modules"} or p.suffix.lower() in {".key",".pem",".p12",".ipa",".dmg",".jar",".zip",".jks"}:
         sys.exit("Refusing non-source file "+name)'
 done
 for repo in "${repos[@]}"; do
