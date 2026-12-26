@@ -102,6 +102,8 @@ class Engine {
     static long sizeOf(JsonObject data,String key){
         return data.has(key)&&!data.get(key).isJsonNull()?data.get(key).getAsLong():-1;
     }
+    static volatile boolean desktop;
+    static final class RepairNeeded extends IOException{}
     record FileTask(String path,String url,String hash,long size){
         FileTask(String path,String url,String hash){this(path,url,hash,-1);}
         Path target(){return cache.resolve(path);}
@@ -153,6 +155,7 @@ class Engine {
                     catch(IOException ignored){/* Try the original URL if the local copy is inaccessible. */}
                 }
                 if(!copied){
+                    if(desktop)throw new RepairNeeded();
                     Transfers.awaitResume();
                     Transfers.download(this,tmp,packSource,alternatives);
                 }

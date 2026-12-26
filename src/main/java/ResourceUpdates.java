@@ -448,6 +448,7 @@ final class ResourceUpdates extends Catalog {
         var changes=merge(scan,selected);
         if(changes.isEmpty())return 0;
         var sources=prepare(changes,status);
+        DownloadWorker.commit();
         scan.verify();
         verifyMods(sources);
         Path store=root.resolve("resource-backups");

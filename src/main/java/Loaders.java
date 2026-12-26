@@ -51,6 +51,7 @@ final class Loaders extends Engine {
             if(lock==null)throw new IOException(display(id)+" 正在安装，请勿重复操作");
             if(Versions.installed(id))throw new IOException(display(id)+" 已安装，请切换到已有实例");
             var profile=installNew(release,kind,javaBin,status,id,null);
+            DownloadWorker.commit();
             if(!id.equals("26.1"))Versions.write(profile.dir().resolve("installed.json"),profile);
             return profile;
         }catch(java.nio.channels.OverlappingFileLockException e){

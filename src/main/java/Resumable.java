@@ -45,8 +45,12 @@ final class Resumable {
         int stripe=hash.hashCode()&255;
         synchronized(locks[stripe]){
             try(var owner=FileChannel.open(dir.resolve(stripe+".lock"),CREATE,WRITE,NOFOLLOW_LINKS);
-                var lock=owner.tryLock()){
-                if(lock==null)throw new IOException("另一个启动器正在下载，请稍后重试");
+                var lock=owner.lock()){
+                if(Files.isRegularFile(file.target(),NOFOLLOW_LINKS)){
+                    try(var input=Files.newInputStream(file.target(),NOFOLLOW_LINKS)){
+                        if(Engine.copyVerified(input,temp,hash))return;
+                    }
+                }
                 new Resumable(file,dir,route,pack).run(temp);
             }
         }

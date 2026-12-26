@@ -69,8 +69,60 @@ public class MCLG extends Style {
     String runtime=defaultJava();
     JLabel javaPath=label("",13,muted);
     boolean busy;
+    final DownloadQueue downloadsQueue=new DownloadQueue(home.resolve("downloads-v1.json"),()->runtime,
+        job->SwingUtilities.invokeLater(()->onDownload(job)),this::message);
+    final DownloadsPage managerPage=new DownloadsPage(this,downloadsQueue);
+    final javax.swing.Timer taskTimer=new javax.swing.Timer(450,e->{
+        if(this.currentPage==12)managerPage.refresh();
+        var jobs=downloadsQueue.list();
+        int active=0;double speed=0;
+        for(var j:jobs)if(j.state==DownloadQueue.State.RUNNING||j.state==DownloadQueue.State.INSTALLING){active++;speed+=j.speed;}
+        if(!busy)rate.setText(active==0?"":"下载管理   ·   "+active+" 个任务   ·   "+DownloadProgress.format((long)speed)+"/s");
+    });
+    String launchAfter;
+    void enqueue(DownloadQueue.Request request){
+        var job=downloadsQueue.add(request);
+        if(job.state==DownloadQueue.State.PAUSED||job.state==DownloadQueue.State.FAILED)downloadsQueue.resume(job);
+        show(12);message("已加入下载管理   ·   "+request.name());
+    }
+    void onDownload(DownloadQueue.Job job){
+        if(!frame.isDisplayable())return;
+        var r=job.request;
+        managerPage.refresh();
+        if(job.state==DownloadQueue.State.CONFIRM){
+            if(currentPage==12&&!busy)confirmPlan(job);
+            else message("整合包清单已下载，请在下载管理中确认安装");
+            return;
+        }
+        if(job.state==DownloadQueue.State.FAILED){message("下载未完成，请在下载管理中查看原因");return;}
+        if(job.state!=DownloadQueue.State.DONE)return;
+        if(r.kind()==DownloadQueue.Kind.LAUNCHER){
+            JOptionPane.showMessageDialog(frame,"已更新到 "+r.upgrade().version()+"。请重新打开启动器。");
+            closeApp();return;
+        }
+        if(r.kind()==DownloadQueue.Kind.VERSION||r.kind()==DownloadQueue.Kind.PACK){
+            refreshLocal();refreshModpacks();versions.repaint();
+            if(!busy&&currentPage==12&&downloadsQueue.list().stream().noneMatch(j->!j.state.finished()&&j.state!=DownloadQueue.State.FAILED))
+                switchTo(r.instance());
+        }else if(r.instance().equals(mc)){
+            if(currentPage==2)refresh();
+            if(currentPage==7)shaders.reload();
+            if(currentPage==8)resources.reload();
+            if(r.kind()==DownloadQueue.Kind.REPAIR&&job.id.equals(launchAfter)&&!busy){
+                launchAfter=null;launch();return;
+            }
+        }
+        message("下载完成   ·   "+r.name());
+    }
+    void closeApp(){
+        if(busy&&JOptionPane.showConfirmDialog(frame,"退出将结束当前操作。未完成的下载下次自动继续。","退出 MCLG",JOptionPane.OK_CANCEL_OPTION)!=0)return;
+        try{save();}catch(Exception e){error(e);return;}
+        downloadsQueue.close();taskTimer.stop();frame.setEnabled(false);message("正在保存下载进度…");
+        new Thread(()->{try{downloadsQueue.awaitClose(10);}catch(InterruptedException ignored){}
+            System.exit(0);},"MCLG shutdown").start();
+    }
     ArrayList<JButton> tabs=new ArrayList<>();
-    String[] headings={"启动游戏","下载中心","模组管理","导入文件","角色外观","运行设置","版本管理","光影管理","资源包管理","启动器个性化","整合包管理","支持作者"};
+    String[] headings={"启动游戏","下载中心","模组管理","导入文件","角色外观","运行设置","版本管理","光影管理","资源包管理","启动器个性化","整合包管理","支持作者","下载管理"};
     static JLabel label(String text,int size,Color color){
         var l=new JLabel(text);l.putClientProperty("html.disable",true);l.setFont(new Font("SansSerif",size>=16?1:0,size));l.setForeground(color);return l;
     }
@@ -119,6 +171,7 @@ public class MCLG extends Style {
         if(i==7)shaders.reload();
         if(i==8)resources.reload();
         if(i==10)refreshModpacks();
+        if(i==12)managerPage.refresh();
         if(i==1&&(Versions.installed(mc)||kind.getSelectedIndex()==3)&&downloadsPane.getSelectedIndex()==0&&!busy&&hits.getModel().getSize()==0&&query.getText().isBlank())popular();
         ((CardLayout)deck.getLayout()).show(deck,""+i);
         for(int n=0;n<tabs.size();n++){
@@ -144,7 +197,15 @@ public class MCLG extends Style {
             protected void done(){
                 meter.stop();Transfers.pause(false);pauseDownload.setVisible(false);DownloadProgress.reset(false);rate.setText("");
                 busy=false;choice.setEnabled(true);installVersion.setEnabled(versions.getSelectedIndex()>=0);go.setEnabled(true);progress.setIndeterminate(false);progress.setVisible(false);
-                try{done.accept(get());}catch(Exception e){error(e);}
+                try{done.accept(get());}catch(Exception e){
+                    Throwable cause=e;
+                    while(cause.getCause()!=null)cause=cause.getCause();
+                    if(cause instanceof Engine.RepairNeeded){
+                        var task=downloadsQueue.add(DownloadQueue.Request.repair(mc));
+                        downloadsQueue.resume(task);launchAfter=task.id;show(12);
+                        message("正在补全游戏文件，完成后继续启动");
+                    }else error(e);
+                }
             }
         }.execute();
     }
@@ -163,6 +224,7 @@ public class MCLG extends Style {
     }
     void launch(){
         if(busy)return;
+        if(downloadsQueue.pending(mc)){show(12);message("请先完成或取消此实例的下载");return;}
         if(!Versions.installed(mc)){browseVersions();return;}
         String player=name.getText().strip(),bin=runtime;
         boolean online=mode.getSelectedIndex()==1;
@@ -376,7 +438,17 @@ public class MCLG extends Style {
         });
     }
     void confirmModpack(ReleaseFile selected){
-        work("下载并检查整合包清单…",()->Modpacks.inspect(selected),plan->{
+        enqueue(DownloadQueue.Request.manifest(selected));
+    }
+    void confirmPlan(DownloadQueue.Job job){
+        if(job.state!=DownloadQueue.State.CONFIRM)return;
+        work("读取已下载的整合包清单…",()->{
+            String hash=Modpacks.digest(Modpacks.archive(job.request.pack().data()));
+            var path=cache.resolve("downloads/"+hash);
+            if(!valid(path,hash))throw new IOException("清单已被移除或改变，请取消任务后重新下载。");
+            return Modpacks.parse(path,hash);
+        },plan->{
+            if(job.state!=DownloadQueue.State.CONFIRM)return;
             String profile=Loaders.display(plan.baseId())+" "+plan.loader();
             var title=label(plan.info().title()+"  ·  "+plan.info().version(),17,ink);
             var content=new Object[]{title,hint("Minecraft "+profile),
@@ -385,12 +457,8 @@ public class MCLG extends Style {
                 hint("将新建独立实例，保留所有现有实例和存档。"),
                 hint("包含客户端可选文件和作者配置。仅安装你信任的整合包。")};
             if(JOptionPane.showOptionDialog(frame,content,"安装整合包",JOptionPane.YES_NO_OPTION,JOptionPane.PLAIN_MESSAGE,
-                null,new Object[]{"新建并安装","取消"},"新建并安装")!=0){message("已取消安装");return;}
-            var javaBin=runtime;
-            work("准备安装 "+plan.info().title(),()->Modpacks.install(plan,javaBin,this::message),p->{
-                switchTo(p.id());
-                message("已安装并切换到 "+Modpacks.caption(p.id()));
-            });
+                null,new Object[]{"新建并安装","稍后决定"},"新建并安装")!=0){message("可在下载管理中继续安装");return;}
+            downloadsQueue.confirm(job,plan);show(12);
         });
     }
     final JList<String> modpacks=new JList<>();
@@ -411,6 +479,7 @@ public class MCLG extends Style {
     }
     void removeModpack(String id){
         if(id==null||!Modpacks.isPack(id)||busy)return;
+        if(downloadsQueue.pending(id)){show(12);message("请先完成或取消此实例的下载");return;}
         if(!confirmTrash("移除整合包",label(Modpacks.caption(id),17,ink),hint(Modpacks.details(id)),
             hint("将此实例连同世界、配置、外观和所有资源一起移到废纸篓。"),hint("其他实例不受影响。")))return;
         try{
@@ -488,12 +557,7 @@ public class MCLG extends Style {
         if(JOptionPane.showOptionDialog(frame,body.toArray(),"确认安装",JOptionPane.DEFAULT_OPTION,
                 JOptionPane.PLAIN_MESSAGE,null,actions,actions[0])!=0){message("已取消安装");return;}
         var files=plan.pick(offer&&include.isSelected());
-        work("正在下载并校验 "+files.size()+" 个文件…",()->batch(files,this::message),n->{
-            if(files.stream().anyMatch(d->d.kind()==0))refresh();
-            if(files.stream().anyMatch(d->d.kind()==1))shaders.reload();
-            if(files.stream().anyMatch(d->d.kind()==2))resources.reload();
-            message(n==0?"已安装相同文件":"已安装或恢复 "+n+" 个文件   ·   下次启动生效");
-        });
+        enqueue(DownloadQueue.Request.files(mc,files));
     }
     JPanel item(String title,String subtitle,Icon icon,boolean selected){
         JPanel p=new JPanel(new BorderLayout(14,0));p.setBackground(selected?mint:white);
@@ -589,8 +653,7 @@ public class MCLG extends Style {
     void installOrSwitch(Versions.Release r,String type){
         String id=Loaders.key(r.id(),type);
         if(Versions.installed(id)){switchTo(id);return;}
-        String javaBin=runtime;
-        work("准备安装 "+Loaders.display(id),()->Loaders.install(r,type,javaBin,this::message),p->switchTo(p.id()));
+        enqueue(DownloadQueue.Request.version(r,id));
     }
     String installedTypes(String version){
         var tags=new ArrayList<String>();
@@ -703,6 +766,7 @@ public class MCLG extends Style {
         String id=installedList.getSelectedValue();
         if(id==null){message("请选择要删除的版本");return;}
         if(busy){message("请先退出游戏或等待当前操作结束");return;}
+        if(downloadsQueue.pending(id)){show(12);message("请先完成或取消此实例的下载");return;}
         if(Modpacks.isPack(id)){removeModpack(id);return;}
         var all=new JCheckBox("同时移除本版本的全部游戏数据（包括世界、模组、光影、资源包和外观）");
         if(!confirmTrash("删除版本",label("删除 Minecraft "+Loaders.display(id)+" 的安装？",17,ink),
@@ -810,14 +874,7 @@ public class MCLG extends Style {
         var selected=new ArrayList<ResourceUpdates.Offer>();
         for(int i=0;i<toggles.size();i++)if(toggles.get(i).isSelected())selected.add(scan.offers().get(i));
         if(selected.isEmpty()){message("未选择更新项目");return;}
-        work("正在下载并校验更新…",()->ResourceUpdates.install(scan,selected,this::message),count->{
-            var kinds=new HashSet<Integer>();
-            for(var offer:selected)for(var change:offer.files())kinds.add(change.file().kind());
-            if(kinds.contains(0))refresh();
-            if(kinds.contains(1))shaders.reload();
-            if(kinds.contains(2))resources.reload();
-            message("已完成"+category+"更新    ·    安装 "+count+" 个文件，旧文件已备份");
-        });
+        enqueue(DownloadQueue.Request.updates(scan.instance(),category,selected));
     }
     final class PackPage {
         final int type;
@@ -929,7 +986,8 @@ public class MCLG extends Style {
         });
         var p=panel(new BorderLayout(0,8));
         p.add(stack(row(hint("已安装版本"),targetVersion,listing),
-            row(kind,query,primary("搜索",this::searchNow),button("查找 Iris",()->{if(!Versions.installed(mc)){browseVersions();return;}if(Loaders.type(mc).equals("vanilla")){message("请先切换到带加载器的版本");return;}kind.setSelectedIndex(0);query.setText("Iris");searchNow();}))),BorderLayout.NORTH);
+            row(kind,query,primary("搜索",this::searchNow),button("查找 Iris",()->{if(downloadsQueue.pending(mc)){show(12);message("请先完成或取消此实例的下载");return;}
+        if(!Versions.installed(mc)){browseVersions();return;}if(Loaders.type(mc).equals("vanilla")){message("请先切换到带加载器的版本");return;}kind.setSelectedIndex(0);query.setText("Iris");searchNow();}))),BorderLayout.NORTH);
         p.add(scroll(hits));
         p.add(stack(description,row(primary("查看版本与下载",this::download),prevPage,nextPage,button("查看文件",()->{if(kind.getSelectedIndex()==3)show(10);else open(game.resolve(dirs[kind.getSelectedIndex()]));}))),BorderLayout.SOUTH);
         return p;
@@ -1158,10 +1216,7 @@ public class MCLG extends Style {
                     if(busy){message("发现 MCLG "+offer.version()+"，可在设置中更新");return;}
                     if(JOptionPane.showOptionDialog(frame,new Object[]{"发现新版 MCLG "+offer.version()+"    ·    当前版本 "+Updates.VERSION,notesPane(notes),"将保留旧版备份，更新后请重新打开启动器。"},"MCLG 更新",JOptionPane.DEFAULT_OPTION,JOptionPane.QUESTION_MESSAGE,null,new String[]{"立即更新","稍后"},"立即更新")!=0){message("已暂缓更新");return;}
                     save();
-                    work("正在下载并验证更新…",()->{Updates.apply(offer,Updates.current());return true;},ok->{
-                        JOptionPane.showMessageDialog(frame,"已更新到 "+offer.version()+"。请重新打开启动器。");
-                        System.exit(0);
-                    });
+                    enqueue(DownloadQueue.Request.launcher(offer));
                 }catch(Exception ex){if(manual){message("检查更新失败");JOptionPane.showMessageDialog(frame,"无法验证更新，请检查更新源及网络。\n"+ex.getMessage());}}
             }
         }.execute();
@@ -1330,19 +1385,19 @@ public class MCLG extends Style {
         var links=panel(null);links.setLayout(new BoxLayout(links,BoxLayout.Y_AXIS));
         var brand=row(new JLabel(new ImageIcon(logo.getScaledInstance(38,38,Image.SCALE_SMOOTH))),label("MCLG",21,ink));
         brand.setMaximumSize(new Dimension(200,52));brand.setAlignmentX(.5f);links.add(brand);
-        for(int i:new int[]{0,1,6,2,7,8,10,3,4,9,5,11}){
+        for(int i:new int[]{0,1,12,6,2,7,8,10,3,4,9,5,11}){
             if(i==0||i==2||i==4){
                 var group=hint(i==0?"游戏":i==2?"内容管理":"个人设置");
-                group.setBorder(new EmptyBorder(10,17,5,0));group.setAlignmentX(.5f);
+                group.setBorder(new EmptyBorder(6,17,3,0));group.setAlignmentX(.5f);
                 group.setMaximumSize(new Dimension(200,40));links.add(group);
             }
             int index=i;var b=Glass.link(headings[i],glyph(i<6?i:i+2),()->show(index));
-            b.setMinimumSize(new Dimension(150,28));b.setPreferredSize(new Dimension(170,34));b.setMaximumSize(new Dimension(200,34));b.setAlignmentX(.5f);
-            while(tabs.size()<=i)tabs.add(null);tabs.set(i,b);links.add(b);links.add(Box.createVerticalStrut(2));
+            b.setMinimumSize(new Dimension(150,28));b.setPreferredSize(new Dimension(170,32));b.setMaximumSize(new Dimension(200,32));b.setAlignmentX(.5f);
+            while(tabs.size()<=i)tabs.add(null);tabs.set(i,b);links.add(b);links.add(Box.createVerticalStrut(1));
         }
         nav.add(links);nav.add(row(hint("MCLG  "+Updates.VERSION+"  ·  macOS")),BorderLayout.SOUTH);
         deck.setBackground(bg);deck.add(home(),"0");
-        int i=1;for(var p:List.of(downloads(),manager(),imports(),looks(),settings(),localPage(),shaders.page(),resources.page(),personalize(),modpackPage(),supportPage())){
+        int i=1;for(var p:List.of(downloads(),manager(),imports(),looks(),settings(),localPage(),shaders.page(),resources.page(),personalize(),modpackPage(),supportPage(),managerPage)){
             var page=panel(new BorderLayout());page.setBorder(new EmptyBorder(18,20,14,20));
             var body=card(white,18);body.add(p);page.add(body);deck.add(page,""+i++);
         }
@@ -1361,10 +1416,15 @@ public class MCLG extends Style {
         }});
         recolor(frame.getContentPane());
         frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
-        frame.addWindowListener(new WindowAdapter(){public void windowClosing(WindowEvent e){
-            if(busy&&JOptionPane.showConfirmDialog(frame,"退出会中断当前任务。重新下载相同版本时将尝试续传。已启动的游戏将继续运行。","退出 MCLG",JOptionPane.OK_CANCEL_OPTION)!=0)return;
-            try{save();}catch(Exception ex){error(ex);}System.exit(0);
-        }});
+        frame.addWindowListener(new WindowAdapter(){
+            public void windowClosing(WindowEvent e){closeApp();}
+            public void windowClosed(WindowEvent e){taskTimer.stop();downloadsQueue.close();}
+        });
+        if(Desktop.isDesktopSupported()&&Desktop.getDesktop().isSupported(Desktop.Action.APP_QUIT_HANDLER))
+            Desktop.getDesktop().setQuitHandler((e,response)->{response.cancelQuit();SwingUtilities.invokeLater(this::closeApp);});
+        Engine.desktop=true;
+        try{downloadsQueue.restore();}catch(IOException failure){message(failure.getMessage());}
+        taskTimer.start();
         frame.setMinimumSize(new Dimension(940,660));frame.setSize(1060,710);frame.setLocationRelativeTo(null);
         if(Boolean.parseBoolean(prefs.getProperty("intro","true"))){
             var intro=new Intro(frame,introSound(),this::startupUpdate);

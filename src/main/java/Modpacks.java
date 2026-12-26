@@ -146,8 +146,10 @@ final class Modpacks extends Engine {
     }
     interface Installer{Versions.Profile prepare(String id)throws Exception;}
     static Versions.Profile install(Plan pack,Consumer<String> status,Installer installer)throws Exception{
+        return install(pack,status,installer,pack.baseId()+"+"+UUID.randomUUID().toString().substring(0,8));
+    }
+    static Versions.Profile install(Plan pack,Consumer<String> status,Installer installer,String id)throws Exception{
         if(!valid(pack.archive(),pack.hash()))throw new IOException("整合包已变化，请重新选择");
-        String id=pack.baseId()+"+"+UUID.randomUUID().toString().substring(0,8);
         Files.createDirectories(base);
         Path dir=Files.createDirectory(Versions.directory(id));
         var pool=Executors.newFixedThreadPool(24);
@@ -188,6 +190,7 @@ final class Modpacks extends Engine {
                     }
                 }
             }
+            DownloadWorker.commit();
             Versions.write(dir.resolve("pack.json"),pack.info());
             // installed.json is the commit marker. Incomplete instances never appear in the selector.
             Versions.write(dir.resolve("installed.json"),profile);

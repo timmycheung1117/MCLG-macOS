@@ -406,21 +406,22 @@ class Catalog extends Engine {
             var jobs=new ExecutorCompletionService<Map.Entry<Download,Path>>(pool);
             downloads.forEach(d->DownloadProgress.plan(d.hash(),d.size()));
             for(var d:downloads.stream().sorted(Comparator.comparingLong(Download::size).reversed()).toList())jobs.submit(()->Map.entry(d,d.fetch()));
-            // Only inspect mod IDs, and overlap that work with network I/O.
-            if(downloads.stream().anyMatch(d->d.kind()==0)){
-                Management.checkFolder(root,game.resolve("mods"));
-                for(var path:Library.modPaths())try{
-                    old.computeIfAbsent(modId(path),t->new ArrayList<>()).add(path);
-                }catch(Exception ignored){}
-            }
             for(int i=1;i<=downloads.size();i++){
                 var result=jobs.take().get();
                 ready.put(result.getKey(),result.getValue());
                 status.accept("已校验 "+i+" / "+downloads.size()+"    ·    "+result.getKey().name());
             }
         }finally{pool.shutdownNow();}
+        DownloadWorker.commit();
         Management.ensureStopped(mc);
         status.accept("正在安装到 "+Loaders.display(mc)+"…");
+        // Scan only after taking the install lock so a concurrent job cannot leave stale paths.
+        if(downloads.stream().anyMatch(d->d.kind()==0)){
+            Management.checkFolder(root,game.resolve("mods"));
+            for(var path:Library.modPaths())try{
+                old.computeIfAbsent(modId(path),t->new ArrayList<>()).add(path);
+            }catch(Exception ignored){}
+        }
         var moved=new LinkedHashMap<Path,Path>();var added=new ArrayList<Path>();
         var seen=new HashSet<String>();
         try{

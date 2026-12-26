@@ -9,7 +9,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.StandardCopyOption.*;
 
 class Updates extends Engine {
-    static final String VERSION="2.8.6";
+    static final String VERSION="2.8.7";
     static final URI OFFICIAL=URI.create("https://mclg-mac.aloftcord.chatgpt.site/");
     record Offer(URI source,String version,String digest){}
     static Path current()throws Exception{
@@ -67,17 +67,47 @@ class Updates extends Engine {
     }
     static void apply(Offer offer,Path target)throws Exception{
         if(!newer(offer.version())||!offer.equals(check(offer.source())))throw new IOException("更新已变动，请重新检查");
-        byte[] data=read(offer.source(),"MCLG.jar",64*1024*1024);
+        byte[] data;
+        var source=offer.source();
+        if("file".equals(source.getScheme()))data=read(source,"MCLG.jar",64*1024*1024);
+        else{
+            var response=get(source.toASCIIString()+(source.toASCIIString().endsWith("/")?"":"/")+"MCLG.jar");
+            var progress=DownloadProgress.begin(offer.digest(),response.headers().firstValueAsLong("Content-Length").orElse(-1));
+            try(var in=response.body();var buffer=new ByteArrayOutputStream()){
+                byte[] chunk=new byte[32768];
+                for(int n;(n=in.read(chunk))!=-1;){
+                    if(Thread.currentThread().isInterrupted())throw new InterruptedException();
+                    if(buffer.size()+n>64*1024*1024)throw new IOException("更新包过大");
+                    buffer.write(chunk,0,n);
+                    if(progress!=null)progress.current.addAndGet(n);
+                }
+                data=buffer.toByteArray();
+            }finally{DownloadProgress.finish(offer.digest());}
+        }
         if(!HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)).equals(offer.digest()))throw new IOException("更新包校验失败");
+        boolean bundle=Boolean.getBoolean("mclg.macBundle");
+        Path current=target;
+        if(bundle)target=Files.createDirectories(support.resolve("MCLG/mac-updates").resolve(offer.version())).resolve("MCLG.jar");
         Path temp=Files.createTempFile(target.getParent(),".mclg-",".jar");
         try{
             Files.write(temp,data);
             try(var jar=new JarFile(temp.toFile())){
                 if(jar.getEntry("MCLG.class")==null||!"MCLG".equals(jar.getManifest().getMainAttributes().getValue("Main-Class")))throw new IOException("无效的启动器");
             }
+            byte[] manifest=bundle?read(offer.source(),"latest.txt",2048):null;
+            if(bundle&&!new String(manifest,UTF_8).startsWith(offer.version()+"\n"+offer.digest()+"\n"))
+                throw new IOException("更新版本已变化");
+            DownloadWorker.commit();
             Path backup=target.resolveSibling(target.getFileName()+".bak");
-            Files.copy(target,backup,REPLACE_EXISTING);
+            Files.copy(current,backup,REPLACE_EXISTING);
             Files.move(temp,target,ATOMIC_MOVE,REPLACE_EXISTING);
+            if(bundle){
+                Path marker=Files.createTempFile(target.getParent(),"manifest-",".tmp");
+                try{
+                    Files.write(marker,manifest);
+                    Files.move(marker,target.resolveSibling("latest.txt"),ATOMIC_MOVE,REPLACE_EXISTING);
+                }finally{Files.deleteIfExists(marker);}
+            }
         }finally{Files.deleteIfExists(temp);}
     }
 }

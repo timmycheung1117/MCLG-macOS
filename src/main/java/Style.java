@@ -38,6 +38,7 @@ class Style extends Library {
                     case 8->{g.drawPolygon(new int[]{2,10,18,10},new int[]{6,2,6,10},4);for(int t:new int[]{10,14})g.drawPolyline(new int[]{2,10,18},new int[]{t,t+4,t},3);}
                     case 9->{g.drawOval(6,6,8,8);for(int j=0;j<8;j++){g.drawLine(10,1,10,3);g.rotate(Math.PI/4,10,10);}}
                     case 10->{g.drawRoundRect(2,3,16,14,3,3);g.drawOval(5,6,3,3);g.drawPolyline(new int[]{3,7,12,18},new int[]{15,12,8,15},4);}
+                    case 14->{for(int line:new int[]{4,10,16}){g.fillOval(1,line-1,3,3);g.drawLine(7,line,18,line);}}
                     case 13->{var heart=new java.awt.geom.Path2D.Double();heart.moveTo(10,18);
                         heart.curveTo(-9,6,6,-4,10,5);heart.curveTo(14,-4,29,6,10,18);g.draw(heart);}
                     case 12->{g.drawPolygon(new int[]{2,10,18,18,10,2},new int[]{5,1,5,14,19,14},6);g.drawPolyline(new int[]{2,10,18},new int[]{5,9,5},3);g.drawLine(10,9,10,19);g.drawLine(6,3,14,7);}
