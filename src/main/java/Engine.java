@@ -16,6 +16,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 class Engine {
     static final Path support=Path.of(System.getProperty("user.home"),"Library/Application Support");
     static final Path home=Path.of(System.getProperty("mclg.dir",support.resolve("MCLG/26.1").toString()));
+    // Keep isolated game/test directories independent from the user's launcher.
+    static final Path jarUpdates=(System.getProperty("mclg.dir")==null?support.resolve("MCLG"):home).resolve("jar-updates");
     static final Path base=System.getProperty("mclg.dir")==null?home.getParent():home.resolve("instances"),cache=home.resolve("cache");
     static volatile Path root=home,game=root.resolve("game");
     static volatile String mc="26.1";
@@ -23,6 +25,15 @@ class Engine {
     static final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
     static final String LAUNCHER_VERSION=Updates.VERSION;
     static String currentJava(){return Path.of(System.getProperty("java.home"),"bin","java").toString();}
+    static ProcessBuilder updatedLauncher(Path jar,String[] args){
+        var command=new ArrayList<>(List.of(currentJava(),"-Dmclg.loadedUpdate=true","-Duser.home="+System.getProperty("user.home")));
+        if(System.getProperty("os.name").startsWith("Mac"))command.add("-Xdock:name=MCLG");
+        if(System.getProperty("mclg.dir")!=null)command.add("-Dmclg.dir="+home);
+        command.add("-jar");
+        command.add(jar.toString());
+        command.addAll(Arrays.asList(args));
+        return new ProcessBuilder(command).inheritIO();
+    }
     static final String USER_AGENT="MCLG/"+LAUNCHER_VERSION+" (macOS Minecraft launcher)";
     // The launcher must also time out if a host stops sending data after HTTP headers.
     static HttpURLConnection updateConnection(URI uri,int connectMillis,int readMillis)throws IOException{

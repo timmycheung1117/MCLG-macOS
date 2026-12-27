@@ -97,7 +97,8 @@ public class MCLG extends Style {
         if(job.state==DownloadQueue.State.FAILED){message("下载未完成，请在下载管理中查看原因");return;}
         if(job.state!=DownloadQueue.State.DONE)return;
         if(r.kind()==DownloadQueue.Kind.LAUNCHER){
-            JOptionPane.showMessageDialog(frame,"已更新到 "+r.upgrade().version()+"。请重新打开启动器。");
+            String reopen=Boolean.getBoolean("mclg.macBundle")?"请重新打开 MCLG.app。":"请再次双击原来的 JAR 文件。";
+            JOptionPane.showMessageDialog(frame,"已安装 MCLG "+r.upgrade().version()+"。"+reopen);
             closeApp();return;
         }
         if(r.kind()==DownloadQueue.Kind.VERSION||r.kind()==DownloadQueue.Kind.PACK){
@@ -1214,7 +1215,7 @@ public class MCLG extends Style {
                     var offer=get();
                     if(!Updates.newer(offer.version())){if(manual)message("当前已是最新版本 · MCLG "+Updates.VERSION);return;}
                     if(busy){message("发现 MCLG "+offer.version()+"，可在设置中更新");return;}
-                    if(JOptionPane.showOptionDialog(frame,new Object[]{"发现新版 MCLG "+offer.version()+"    ·    当前版本 "+Updates.VERSION,notesPane(notes),"将保留旧版备份，更新后请重新打开启动器。"},"MCLG 更新",JOptionPane.DEFAULT_OPTION,JOptionPane.QUESTION_MESSAGE,null,new String[]{"立即更新","稍后"},"立即更新")!=0){message("已暂缓更新");return;}
+                    if(JOptionPane.showOptionDialog(frame,new Object[]{"发现新版 MCLG "+offer.version()+"    ·    当前版本 "+Updates.VERSION,notesPane(notes),"新版将单独保存。安装后请双击原来的启动器。"},"MCLG 更新",JOptionPane.DEFAULT_OPTION,JOptionPane.QUESTION_MESSAGE,null,new String[]{"立即更新","稍后"},"立即更新")!=0){message("已暂缓更新");return;}
                     save();
                     enqueue(DownloadQueue.Request.launcher(offer));
                 }catch(Exception ex){if(manual){message("检查更新失败");JOptionPane.showMessageDialog(frame,"无法验证更新，请检查更新源及网络。\n"+ex.getMessage());}}
@@ -1434,6 +1435,7 @@ public class MCLG extends Style {
         }else{frame.setVisible(true);SwingUtilities.invokeLater(this::startupUpdate);}
     }
     public static void main(String[] args){
+        if(Updates.startInstalled(args))return;
         System.setProperty("apple.awt.application.name","MCLG");
         SwingUtilities.invokeLater(()->{try{new MCLG().init();}catch(Throwable e){e.printStackTrace();JOptionPane.showMessageDialog(null,e.toString());}});
     }

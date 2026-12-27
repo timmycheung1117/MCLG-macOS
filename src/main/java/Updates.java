@@ -9,7 +9,9 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.StandardCopyOption.*;
 
 class Updates extends Engine {
-    static final String VERSION="2.8.10";
+    static final String VERSION="2.8.11";
+    private static final String VERSION_PATTERN="[0-9]{1,6}(\\.[0-9]{1,6}){1,2}";
+    private static final int MAX_JAR=64*1024*1024;
     static final URI OFFICIAL=URI.create("https://mclg-mac.aloftcord.chatgpt.site/");
     static final URI MIRROR=URI.create("https://gicp.fun/s/ifbak6/");
     record Offer(URI source,String version,String digest,boolean automatic){}
@@ -78,7 +80,7 @@ class Updates extends Engine {
     }
     private static Offer parse(URI base,byte[] manifest,boolean automatic)throws Exception{
         String[] a=new String(manifest,UTF_8).strip().split("\\R");
-        if(a.length!=3||!a[0].matches("[0-9]{1,6}(\\.[0-9]{1,6}){1,2}")||!a[1].matches("[a-f0-9]{64}"))throw new IOException("更新清单无效");
+        if(a.length!=3||!a[0].matches(VERSION_PATTERN)||!a[1].matches("[a-f0-9]{64}"))throw new IOException("更新清单无效");
         verify(a[0]+"\n"+a[1]+"\n",a[2]);
         return new Offer(base,a[0],a[1],automatic);
     }
@@ -108,11 +110,58 @@ class Updates extends Engine {
         catch(Exception ignored){}
         return "暂时无法验证更新日志。你可以稍后重试，或继续安装已签名的更新。";
     }
-    static boolean newer(String version){
-        var a=version.split("\\.");var b=VERSION.split("\\.");
+    static boolean newer(String version){return compareVersions(version,VERSION)>0;}
+    private static int compareVersions(String left,String right){
+        var a=left.split("\\.");var b=right.split("\\.");
         for(int i=0;i<3;i++){
             int d=(i<a.length?Integer.parseInt(a[i]):0)-(i<b.length?Integer.parseInt(b[i]):0);
-            if(d!=0)return d>0;
+            if(d!=0)return d;
+        }
+        return 0;
+    }
+    private static void checkJar(Path file)throws IOException{
+        try(var jar=new JarFile(file.toFile())){
+            var manifest=jar.getManifest();
+            if(manifest==null||jar.getEntry("MCLG.class")==null||!"MCLG".equals(manifest.getMainAttributes().getValue("Main-Class")))
+                throw new IOException("无效的启动器");
+        }
+    }
+    private static void checkDigest(byte[] data,String expected)throws Exception{
+        if(!HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)).equals(expected))
+            throw new IOException("更新包校验失败");
+    }
+    // The entry JAR is the trust anchor. Never use a key or an executable path
+    // supplied by a cache entry, and never need network access to start.
+    private static Offer verified(Path dir){
+        Path jar=dir.resolve("MCLG.jar");
+        if(!Files.isDirectory(dir,LinkOption.NOFOLLOW_LINKS)
+                ||!Files.isRegularFile(dir.resolve("latest.txt"),LinkOption.NOFOLLOW_LINKS)
+                ||!Files.isRegularFile(jar,LinkOption.NOFOLLOW_LINKS))return null;
+        try{
+            var offer=check(dir.toUri());
+            if(!dir.getFileName().toString().equals(offer.version()))return null;
+            checkDigest(read(dir.toUri(),"MCLG.jar",MAX_JAR),offer.digest());
+            checkJar(jar);
+            return offer;
+        }catch(Exception invalid){return null;}
+    }
+    static Path installed(){
+        if(Boolean.getBoolean("mclg.macBundle")||!Files.isDirectory(jarUpdates,LinkOption.NOFOLLOW_LINKS))return null;
+        try(var dirs=Files.list(jarUpdates)){
+            return dirs.map(p->p.getFileName().toString()).filter(v->v.matches(VERSION_PATTERN)&&newer(v))
+                .sorted((a,b)->compareVersions(b,a)).map(jarUpdates::resolve)
+                .filter(dir->verified(dir)!=null).map(dir->dir.resolve("MCLG.jar")).findFirst().orElse(null);
+        }catch(IOException|UncheckedIOException unavailable){return null;}
+    }
+    static boolean startInstalled(String[] args){
+        if(Boolean.getBoolean("mclg.loadedUpdate"))return false;
+        Path next=installed();
+        if(next==null)return false;
+        try{
+            updatedLauncher(next,args).start();
+            return true;
+        }catch(IOException failure){
+            System.err.println("无法启动已安装的更新，继续运行当前版本。");
         }
         return false;
     }
@@ -125,37 +174,45 @@ class Updates extends Engine {
         byte[] manifest=read(site,"latest.txt",2048);
         var current=parse(site,manifest,false);
         if(!current.version().equals(expected.version())||!current.digest().equals(expected.digest()))throw new Changed();
-        byte[] data=read(site,"MCLG.jar",64*1024*1024,current.digest());
-        if(!HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data)).equals(current.digest()))
-            throw new IOException("更新包校验失败");
+        byte[] data=read(site,"MCLG.jar",MAX_JAR,current.digest());
+        checkDigest(data,current.digest());
         return new PackageData(data,manifest);
     }
-    static void apply(Offer offer,Path target)throws Exception{
+    static void apply(Offer offer,Path current)throws Exception{
         if(!newer(offer.version()))throw new Changed();
         PackageData update;
         try{update=fetch(offer.source(),offer.automatic(),site->download(site,offer));}
         finally{DownloadProgress.finish(offer.digest());}
-        // Both downloads and signature checks precede all filesystem changes.
-        boolean bundle=Boolean.getBoolean("mclg.macBundle");
-        Path current=target;
-        if(bundle)target=Files.createDirectories(support.resolve("MCLG/mac-updates").resolve(offer.version())).resolve("MCLG.jar");
-        Path temp=Files.createTempFile(target.getParent(),".mclg-",".jar");
+        // Finder's Recents can keep a file-ID URL. Even an atomic replacement
+        // invalidates it. Publish a separate version, never rename the entry JAR.
+        Path root=Boolean.getBoolean("mclg.macBundle")?support.resolve("MCLG/mac-updates"):jarUpdates;
+        Files.createDirectories(root);
+        Path dir=root.resolve(offer.version());
+        if(Files.isSymbolicLink(root)||Files.isSymbolicLink(dir))throw new IOException("无效的更新目录");
+        Path stage=Files.createTempDirectory(root,".install-");
+        Path temp=stage.resolve("MCLG.jar"),backup=stage.resolve("MCLG.jar.bak"),marker=stage.resolve("latest.txt");
         try{
             Files.write(temp,update.jar());
-            try(var jar=new JarFile(temp.toFile())){
-                if(jar.getEntry("MCLG.class")==null||!"MCLG".equals(jar.getManifest().getMainAttributes().getValue("Main-Class")))throw new IOException("无效的启动器");
-            }
+            checkJar(temp);
+            Files.write(marker,update.manifest());
             DownloadWorker.commit();
-            Path backup=target.resolveSibling(target.getFileName()+".bak");
-            Files.copy(current,backup,REPLACE_EXISTING);
-            Files.move(temp,target,ATOMIC_MOVE,REPLACE_EXISTING);
-            if(bundle){
-                Path marker=Files.createTempFile(target.getParent(),"manifest-",".tmp");
-                try{
-                    Files.write(marker,update.manifest());
-                    Files.move(marker,target.resolveSibling("latest.txt"),ATOMIC_MOVE,REPLACE_EXISTING);
-                }finally{Files.deleteIfExists(marker);}
+            var existing=verified(dir);
+            if(existing!=null){
+                if(!existing.digest().equals(offer.digest()))throw new Changed();
+                return;
             }
-        }finally{Files.deleteIfExists(temp);}
+            Files.copy(current,backup);
+            if(!Files.exists(dir,LinkOption.NOFOLLOW_LINKS)){
+                Files.move(stage,dir,ATOMIC_MOVE);
+            }else{
+                // Repair an incomplete local install. Only a matching signed
+                // manifest and JAR can become eligible for launch.
+                if(!Files.isDirectory(dir,LinkOption.NOFOLLOW_LINKS))throw new IOException("无效的更新目录");
+                for(Path part:List.of(backup,temp,marker))
+                    Files.move(part,dir.resolve(part.getFileName()),ATOMIC_MOVE,REPLACE_EXISTING);
+            }
+        }finally{
+            for(Path p:List.of(temp,backup,marker,stage))Files.deleteIfExists(p);
+        }
     }
 }
