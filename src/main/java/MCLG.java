@@ -1174,7 +1174,7 @@ public class MCLG extends Style {
         }catch(Exception e){error(e);}
     }
     void updateSettings(){
-        String src=JOptionPane.showInputDialog(frame,"输入官网 HTTPS 目录或本地网站文件夹的绝对路径。留空使用 MCLG 官方更新源。",prefs.getProperty("updateOverride",""));
+        String src=JOptionPane.showInputDialog(frame,"留空时优先使用官网，连接或下载失败时自动切换到花生壳国内镜像。\n也可以指定 HTTPS 目录或本地文件夹的绝对路径。",prefs.getProperty("updateOverride",""));
         if(src==null)return;
         try{Updates.source(src.strip());prefs.setProperty("updateOverride",src.strip());save();checkUpdate(true);}
         catch(Exception e){error(e);}
@@ -1204,7 +1204,7 @@ public class MCLG extends Style {
         new SwingWorker<Updates.Offer,Void>(){
             String notes;
             protected Updates.Offer doInBackground()throws Exception{
-                var offer=Updates.check(Updates.source(value));
+                var offer=Updates.checkUpdate(value);
                 if(Updates.newer(offer.version()))notes=Updates.notes(offer);
                 return offer;
             }

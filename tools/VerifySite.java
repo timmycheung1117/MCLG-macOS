@@ -2,19 +2,12 @@ import java.nio.file.*;
 import java.util.*;
 import java.net.URI;
 import java.io.IOException;
-import java.net.HttpURLConnection;
 class VerifySite {
  // A streamed body can stall after the response headers have arrived. Give
  // each large download its own connection and a timeout on individual reads.
  static byte[] readSegment(URI uri,int limit)throws Exception{
    for(int attempt=1;;attempt++){
-     var connection=(HttpURLConnection)uri.toURL().openConnection();
-     connection.setConnectTimeout(15000);
-     connection.setReadTimeout(45000);
-     connection.setInstanceFollowRedirects(false);
-     connection.setUseCaches(false);
-     connection.setRequestProperty("User-Agent",Engine.USER_AGENT);
-     connection.setRequestProperty("Connection","close");
+     var connection=Engine.updateConnection(uri,15000,45000);
      try{
        int status=connection.getResponseCode();
        if(status!=200)throw new IOException("HTTP "+status+" "+uri);

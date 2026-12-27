@@ -18,7 +18,7 @@ final class DownloadQueue {
         State(String label){this.label=label;}
         boolean finished(){return this==DONE||this==CANCELLED;}
     }
-    record Upgrade(String version,String digest){}
+    record Upgrade(String version,String digest,boolean mirrorFirst){}
     record Request(Kind kind,String name,String instance,List<Catalog.Download> files,
                    Versions.Release version,Catalog.ReleaseFile pack,List<ResourceUpdates.Offer> updates,Upgrade upgrade){
         static Request files(String instance,List<Catalog.Download> files){
@@ -45,7 +45,7 @@ final class DownloadQueue {
         }
         static Request launcher(Updates.Offer offer){
             return new Request(Kind.LAUNCHER,"MCLG "+offer.version(),"",null,null,null,null,
-                new Upgrade(offer.version(),offer.digest()));
+                new Upgrade(offer.version(),offer.digest(),offer.automatic()&&Updates.MIRROR.equals(offer.source())));
         }
         long size(){
             if(kind==Kind.MANIFEST)return pack.size(3);

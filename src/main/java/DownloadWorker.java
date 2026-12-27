@@ -37,7 +37,7 @@ final class DownloadWorker extends Engine {
             while(!committing){
                 Thread.sleep(350);
                 long now=System.nanoTime(),bytes=launcher?DownloadProgress.snapshot().done():Transfers.bytes();
-                double speed=(bytes-last)*1e9/Math.max(1,now-tick);
+                double speed=Math.max(0,bytes-last)*1e9/Math.max(1,now-tick);
                 average=average==0?speed:.65*average+.35*speed;
                 last=bytes;tick=now;
                 send("progress",DownloadProgress.snapshot().active()&&!Transfers.activity.isBlank()?Transfers.activity:status,average);
@@ -96,10 +96,9 @@ final class DownloadWorker extends Engine {
                 var prefs=new Properties();
                 Path config=home.resolve("launcher.properties");
                 if(Files.isRegularFile(config))try(var input=Files.newInputStream(config)){prefs.load(input);}
-                var offer=Updates.check(Updates.source(prefs.getProperty("updateOverride","")));
-                if(!offer.version().equals(r.upgrade().version())||!offer.digest().equals(r.upgrade().digest()))
-                    throw new IOException("更新版本已变化，请重新检查");
-                if(Updates.newer(offer.version()))Updates.apply(offer,Updates.current());
+                var job=r.upgrade();
+                Updates.applyQueued(prefs.getProperty("updateOverride",""),job.mirrorFirst(),
+                        job.version(),job.digest(),Updates.current());
             }
             case REPAIR->{select(id);prepare(active,s->status=s);}
         }

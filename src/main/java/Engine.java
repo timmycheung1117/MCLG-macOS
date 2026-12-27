@@ -24,6 +24,17 @@ class Engine {
     static final String LAUNCHER_VERSION=Updates.VERSION;
     static String currentJava(){return Path.of(System.getProperty("java.home"),"bin","java").toString();}
     static final String USER_AGENT="MCLG/"+LAUNCHER_VERSION+" (macOS Minecraft launcher)";
+    // The launcher must also time out if a host stops sending data after HTTP headers.
+    static HttpURLConnection updateConnection(URI uri,int connectMillis,int readMillis)throws IOException{
+        var connection=(HttpURLConnection)uri.toURL().openConnection();
+        connection.setConnectTimeout(connectMillis);
+        connection.setReadTimeout(readMillis);
+        connection.setInstanceFollowRedirects(false);
+        connection.setUseCaches(false);
+        connection.setRequestProperty("User-Agent",USER_AGENT);
+        connection.setRequestProperty("Connection","close");
+        return connection;
+    }
     static HttpResponse<InputStream> get(String url) throws Exception {
         var req=HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofMinutes(3))
             .header("User-Agent",USER_AGENT).build();
