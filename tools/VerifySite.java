@@ -41,18 +41,13 @@ class VerifySite {
    if(!Files.readString(state).equals(offer.version()+"\n"+offer.digest()+"\n"))throw new Exception("Unexpected release");
    byte[] bytes=Files.readAllBytes(Path.of("../releases/macOS",offer.version(),"MCLG.jar"));
    if(!HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)).equals(offer.digest()))throw new Exception("Signature mismatch");
+   Path dist=Path.of("../MCLG-Website/dist");
+   var html=Files.readString(dist.resolve("index.html"));
+   if(!html.contains("href=\"MCLG.jar\"")||!html.contains(offer.digest())||
+      html.contains("href=\"MCLG.dmg\"")||Files.exists(dist.resolve("MCLG.dmg")))
+       throw new IOException("Expected the signed JAR as the Mac download");
    var files=new ArrayList<>(List.of("MCLG.jar","latest.txt","notes.txt","index.html","home.png","skin.png","detail.png","MCLG.png","ios-0.1-0.bin","ios-0.1-1.bin","ios-0.1-2.bin","ios-0.1-3.bin","MCLG-Fabric-1.16.5.zip"));
    var config=com.google.gson.JsonParser.parseString(Files.readString(Path.of("../MCLG-Website/data/releases.json"))).getAsJsonObject();
-   files.add("MCLG.dmg");
-   Path mac=Path.of("../releases/macOS",offer.version());
-   var dmg=Path.of("../MCLG-Website/dist/MCLG.dmg");
-   var digest=HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(dmg)));
-   var manifest=com.google.gson.JsonParser.parseString(Files.readString(mac.resolve("manifest.json"))).getAsJsonObject();
-   var html=Files.readString(dmg.resolveSibling("index.html"));
-   if(Files.mismatch(dmg,mac.resolve("MCLG.dmg"))!=-1||!digest.equals(config.get("dmg_sha256").getAsString())
-      ||!digest.equals(manifest.getAsJsonObject("files").get("MCLG.dmg").getAsString())||!html.contains(digest)
-      ||!html.contains("href=\"MCLG.dmg\"")||html.contains("href=\"MCLG.jar\""))
-       throw new IOException("Mac disk image mismatch");
    long length=Files.size(Path.of("../releases/iOS",config.get("horizon").getAsString(),"MCLG-Horizon.ipa"));
    for(int i=0; i*18L*1024*1024<length; i++)files.add("horizon-0.2-"+i+".bin");
    var pool=java.util.concurrent.Executors.newFixedThreadPool(remote?3:1);

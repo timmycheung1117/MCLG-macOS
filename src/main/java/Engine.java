@@ -386,7 +386,7 @@ class Engine {
         var cmd=new ArrayList<>(List.of(java,"-Xmx"+memory+"G","-Xdock:name="+(Modpacks.isPack(mc)?Modpacks.caption(mc):"Minecraft "+Loaders.display(mc)),"-Dmclg.player="+uuid));
         // Delay expensive top-tier compilation of one-off startup code. Keep C2 for hot game code.
         if(profile.major()==25&&Runtime.version().feature()==25&&System.getProperty("java.vm.name","").contains("Server VM")
-            &&Files.isSameFile(Path.of(java),Path.of(System.getProperty("java.home"),"bin/java"))){
+            &&Files.isSameFile(Path.of(java),Path.of(currentJava()))){
             cmd.addAll(List.of("-Xms512M","-XX:Tier4InvocationThreshold=15000","-XX:Tier4CompileThreshold=45000","-XX:Tier4BackEdgeThreshold=120000"));
         }
         Path dock=root.resolve("MCLG.png");
@@ -467,6 +467,6 @@ class Engine {
     }
     public static void main(String[] args)throws Exception{
         var opts=prepare(System.out::println);
-        if(args.length>0)System.out.println(start(opts,"MCLG_Test",null,System.getProperty("java.home")+"/bin/java",3).waitFor());
+        if(args.length>0)System.out.println(start(opts,"MCLG_Test",null,currentJava(),3).waitFor());
     }
 }

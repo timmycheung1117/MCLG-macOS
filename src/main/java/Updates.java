@@ -9,7 +9,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.StandardCopyOption.*;
 
 class Updates extends Engine {
-    static final String VERSION="2.8.8";
+    static final String VERSION="2.8.9";
     static final URI OFFICIAL=URI.create("https://mclg-mac.aloftcord.chatgpt.site/");
     record Offer(URI source,String version,String digest){}
     static Path current()throws Exception{

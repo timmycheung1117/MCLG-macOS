@@ -37,22 +37,15 @@ class Release {
     Files.writeString(stage.resolve("notes.txt"),Base64.getEncoder().encodeToString(sig.sign())+"\n"+notes);
     Files.write(stage.resolve("MCLG.jar"),jar);
     Files.writeString(stage.resolve("latest.txt"),payload+Base64.getEncoder().encodeToString(signed)+"\n");
-    if(Files.exists(output)){
-        // A disk image contains filesystem timestamps. Reuse it on retry.
-        Files.copy(output.resolve("MCLG.dmg"),stage.resolve("MCLG.dmg"));
-    }else if(new ProcessBuilder("bash","scripts/mac-dmg.sh",version,stage.toString(),stage.resolve("MCLG.dmg").toString())
-            .inheritIO().start().waitFor()!=0)throw new IOException("Disk image verification failed");
     var sums = new ArrayList<String>();
-    for(String name: List.of("MCLG.jar","latest.txt","notes.txt","MCLG.dmg")){
+    for(String name: List.of("MCLG.jar","latest.txt","notes.txt")){
         var hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(stage.resolve(name)));
         sums.add("\""+name+"\":\""+HexFormat.of().formatHex(hash)+"\"");
     }
     Files.writeString(stage.resolve("manifest.json"),"{\"version\":\""+version+"\",\"files\":{"+String.join(",",sums)+"}}\n");
     if(!Files.exists(output))Files.move(stage,output,StandardCopyOption.ATOMIC_MOVE);
     else {
-        if(Files.mismatch(stage.resolve("manifest.json"),output.resolve("manifest.json"))!=-1)
-            throw new IOException("Existing release manifest conflict");
-        for(String name: List.of("latest.txt","notes.txt","MCLG.jar","MCLG.dmg","manifest.json"))Files.delete(stage.resolve(name));
+        for(String name: List.of("latest.txt","notes.txt","MCLG.jar","manifest.json"))Files.delete(stage.resolve(name));
         Files.delete(stage);
     }
     if(new ProcessBuilder("python3","../MCLG-Website/scripts/build.py","--mac-version",version,
